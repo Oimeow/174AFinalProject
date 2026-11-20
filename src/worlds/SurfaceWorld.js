@@ -3,9 +3,10 @@
 import * as THREE from 'three';
 import {
 	EYE_HEIGHT, WALK_SPEED, MOUSE_SENSITIVITY,
-	BUILDING_COUNT, BUILDING_MIN_WIDTH, BUILDING_MAX_WIDTH, BUILDING_MIN_HEIGHT, BUILDING_MAX_HEIGHT,
+	CHUNK_SIZE, VIEW_DISTANCE, CHUNK_MARGIN,
+	BUILDINGS_PER_CHUNK, BUILDING_MIN_WIDTH, BUILDING_MAX_WIDTH, BUILDING_MIN_HEIGHT, BUILDING_MAX_HEIGHT,
 } from '../constants.js';
-import { createRandom } from '../systems/random.js';
+import { createRandom, chunkSeed } from '../systems/random.js';
 import { createNpc, TALK_RADIUS } from '../models/npc.js';
 
 const Y_AXIS = new THREE.Vector3(0, 1, 0);
@@ -13,13 +14,16 @@ const MAX_PITCH = Math.PI / 2 - 0.01; // slightly less than straight up/down so 
 const SPAWN_CLEAR_RADIUS = 8; // no buildings this close to the center, so you never spawn inside one (also covers the NPC)
 const NPC_POSITION = new THREE.Vector3(5, 0, -5); // in front of spawn, off to the right
 const GRID_SPACING = 2; // visual only distance between the ground grid lines
+const GROUND_SIZE = (2 * VIEW_DISTANCE + 1) * CHUNK_SIZE; // covers every loaded chunk (5 chunks across = 160 units)
+
+/** Map key for a chunk, e.g. chunkKey(3, -2) -> "3,-2". */
+const chunkKey = (cx, cz) => `${cx},${cz}`;
 
 // Used for any planet param that isn't passed in to enter().
 const DEFAULT_PARAMS = {
 	groundColor: 0x4e7a0b, // brown-greenish
 	skyColor: 0x87ceeb, //sky blue
 	buildingColor: 0x8a8f99, // grey
-	size: 100, // temp side length of the square world
 	seed: 1, // same seed -> same building layout
 	name: 'PLANET', // shown in the HUD
 };
@@ -41,6 +45,12 @@ export class SurfaceWorld {
 		this.pitch = 0; // look up/down, radians around the camera's X
 
 		this.keys = new Set(); // codes of keys currently held down, e.g. 'KeyW'
+
+		// Loaded chunks, keyed by chunkKey(cx, cz). Each is { cx, cz, buildings }, where buildings holds
+		// { mesh, x, z, width, depth, height }. x/z is the footprint center on the ground, numbers are kept
+		// separately from the mesh so game logic (chunks, collision, destruction) doesn't have to recompute objects.
+		this.chunks = new Map();
+		this.currentChunk = null; // key of the chunk the player is standing in
 	}
 
 	/**
@@ -52,9 +62,11 @@ export class SurfaceWorld {
 		const planet = { ...DEFAULT_PARAMS, ...params }; // defaults - ... in js just means use params defined above, overridden by whatever was passed in
 		this.planet = planet;
 		this.hud.setPlanet(planet.name);
+		this.hud.setSeed(planet.seed);
 
 		this.scene.background = new THREE.Color(planet.skyColor);
-		this.scene.fog = new THREE.Fog(planet.skyColor, 20, planet.size / 2); // hides the world's edge with built in fog!
+		// Fully fogged by the edge of the loaded area, so chunks popping in/out out there are never seen.
+		this.scene.fog = new THREE.Fog(planet.skyColor, 20, VIEW_DISTANCE * CHUNK_SIZE);
 
 		// Soft fill light: sky color from above, ground color bounced from below.
 		const hemiLight = new THREE.HemisphereLight(planet.skyColor, planet.groundColor, 0.6);
@@ -66,23 +78,25 @@ export class SurfaceWorld {
 
 		this.scene.add(hemiLight, sun);
 
-		const ground = new THREE.Mesh(
-			new THREE.PlaneGeometry(planet.size, planet.size),
+		// The ground isn't infinite, it just follows the player around (see update()).
+		this.ground = new THREE.Mesh(
+			new THREE.PlaneGeometry(GROUND_SIZE, GROUND_SIZE),
 			new THREE.MeshPhongMaterial({ color: planet.groundColor })
 		);
 
-		ground.rotation.x = -Math.PI / 2; // PlaneGeometry faces +Z by default; lay it flat facing +Y
-		this.scene.add(ground);
+		this.ground.rotation.x = -Math.PI / 2; // PlaneGeometry faces +Z by default; lay it flat facing +Y
+		this.scene.add(this.ground);
 
 		// Faint grid so you can tell you're moving on untextured floor.
-		const grid = new THREE.GridHelper(planet.size, planet.size / GRID_SPACING, 0x000000, 0x000000);
-		grid.material.transparent = true;
-		grid.material.opacity = 0.15;
+		this.grid = new THREE.GridHelper(GROUND_SIZE, GROUND_SIZE / GRID_SPACING, 0x000000, 0x000000);
+		this.grid.material.transparent = true;
+		this.grid.material.opacity = 0.15;
 
-		grid.position.y = 0.01; // just above the ground so the two don't flicker (z-fighting hehe)
-		this.scene.add(grid);
+		this.grid.position.y = 0.01; // just above the ground so the two don't flicker (z-fighting hehe)
+		this.scene.add(this.grid);
 
-		this.generateBuildings(planet);
+		// One 1x1x1 box shared by every building; each mesh scales it. Made once here, not per chunk.
+		this.buildingGeometry = new THREE.BoxGeometry(1, 1, 1);
 
 		this.npc = createNpc();
 		this.npc.position.copy(NPC_POSITION);
@@ -96,6 +110,9 @@ export class SurfaceWorld {
 		this.yaw = 0;
 		this.pitch = 0;
 
+		this.currentChunk = null; // forces updateChunks() to load the starting area
+		this.updateChunks();
+
 		this.renderer.domElement.addEventListener('click', this.handleClick);
 		document.addEventListener('mousemove', this.handleMouseMove);
 		window.addEventListener('keydown', this.handleKeyDown);
@@ -104,26 +121,60 @@ export class SurfaceWorld {
 	}
 
 	/**
-	 * Place BUILDING_COUNT boxes of random size at random spots. Buildings may overlap for now.
-	 * @param {object} planet the merged planet params from enter()
+	 * Load every chunk within VIEW_DISTANCE of the player and unload the rest.
+	 * Cheap to call every frame: it returns right away unless the player crossed into a new chunk.
 	 */
-	generateBuildings(planet) {
-		const random = createRandom(planet.seed);
-		const between = (min, max) => min + random() * (max - min); // random number in [min, max)
-		const geometry = new THREE.BoxGeometry(1, 1, 1); // starts as this, mesh scales box
-		const baseColor = new THREE.Color(planet.buildingColor);
-		const half = planet.size / 2;
+	updateChunks() {
+		// Which chunk the player is in. floor (not round/truncate) so -0.5 -> chunk -1, not 0.
+		const cx = Math.floor(this.camera.position.x / CHUNK_SIZE);
+		const cz = Math.floor(this.camera.position.z / CHUNK_SIZE);
+		const key = chunkKey(cx, cz);
+		if (key === this.currentChunk) return; // same chunk as last frame, nothing to do
+		this.currentChunk = key;
 
-		let placed = 0;
-		// Cap the attempts so a crowded world can't loop forever if spots keep getting rejected.
-		for (let attempt = 0; attempt < BUILDING_COUNT * 10 && placed < BUILDING_COUNT; attempt++) {
+		// Load the square of chunks around the player, remembering which ones should exist.
+		const wanted = new Set();
+		for (let dx = -VIEW_DISTANCE; dx <= VIEW_DISTANCE; dx++) {
+			for (let dz = -VIEW_DISTANCE; dz <= VIEW_DISTANCE; dz++) {
+				const k = chunkKey(cx + dx, cz + dz);
+				wanted.add(k);
+				if (!this.chunks.has(k)) this.loadChunk(cx + dx, cz + dz);
+			}
+		}
+
+		// Anything loaded that's no longer in that square is too far away now.
+		for (const k of this.chunks.keys()) {
+			if (!wanted.has(k)) this.unloadChunk(k);
+		}
+	}
+
+	/**
+	 * Build one chunk's buildings. Its random generator is seeded from the planet seed + the chunk's coords,
+	 * so a chunk always comes out the same, no matter what order chunks load in. Buildings may overlap for now.
+	 * @param {number} cx chunk column
+	 * @param {number} cz chunk row
+	 */
+	loadChunk(cx, cz) {
+		const random = createRandom(chunkSeed(this.planet.seed, cx, cz));
+		const between = (min, max) => min + random() * (max - min); // random number in [min, max)
+		const baseColor = new THREE.Color(this.planet.buildingColor);
+
+		// This chunk's square of ground, shrunk by the margin on every side so no building pokes into a neighbor.
+		const minX = cx * CHUNK_SIZE + CHUNK_MARGIN;
+		const minZ = cz * CHUNK_SIZE + CHUNK_MARGIN;
+		const span = CHUNK_SIZE - 2 * CHUNK_MARGIN; // usable side length
+
+		const chunk = { cx, cz, buildings: [] };
+
+		// Cap the attempts so a crowded chunk can't loop forever if spots keep getting rejected.
+		for (let attempt = 0; attempt < BUILDINGS_PER_CHUNK * 10 && chunk.buildings.length < BUILDINGS_PER_CHUNK; attempt++) {
 			const width = between(BUILDING_MIN_WIDTH, BUILDING_MAX_WIDTH);   // along x
 			const depth = between(BUILDING_MIN_WIDTH, BUILDING_MAX_WIDTH);   // along z
 			const height = between(BUILDING_MIN_HEIGHT, BUILDING_MAX_HEIGHT);
 
-			// Center point, chosen so the whole footprint stays inside the world.
-			const x = between(-half + width / 2, half - width / 2);
-			const z = between(-half + depth / 2, half - depth / 2);
+			// Center point, chosen so the whole footprint stays inside the usable square.
+			const x = between(minX + width / 2, minX + span - width / 2);
+			const z = between(minZ + depth / 2, minZ + span - depth / 2);
 
 			// Distance from spawn (the origin) to the nearest point of this footprint.
 			const nearestX = THREE.MathUtils.clamp(0, x - width / 2, x + width / 2);
@@ -131,12 +182,26 @@ export class SurfaceWorld {
 			if (Math.hypot(nearestX, nearestZ) < SPAWN_CLEAR_RADIUS) continue; // too close, try another spot
 
 			const color = baseColor.clone().offsetHSL(0, 0, (random() - 0.5) * 0.2); // a bit lighter/darker
-			const building = new THREE.Mesh(geometry, new THREE.MeshPhongMaterial({ color }));
-			building.scale.set(width, height, depth);
-			building.position.set(x, height / 2, z); // box is centered on its middle, so lift it by half its height
-			this.scene.add(building);
-			placed++;
+			const mesh = new THREE.Mesh(this.buildingGeometry, new THREE.MeshPhongMaterial({ color }));
+			mesh.scale.set(width, height, depth);
+			mesh.position.set(x, height / 2, z); // box is centered on its middle, so lift it by half its height
+			this.scene.add(mesh);
+			chunk.buildings.push({ mesh, x, z, width, depth, height });
 		}
+
+		this.chunks.set(chunkKey(cx, cz), chunk);
+	}
+
+	/**
+	 * Remove a chunk's buildings from the scene and free their GPU memory.
+	 * @param {string} key the chunk's chunkKey()
+	 */
+	unloadChunk(key) {
+		for (const building of this.chunks.get(key).buildings) {
+			this.scene.remove(building.mesh);
+			building.mesh.material.dispose(); // each building has its own material; the geometry is shared, so leave it
+		}
+		this.chunks.delete(key);
 	}
 
 	/** @param {number} dt seconds since last frame */
@@ -155,6 +220,15 @@ export class SurfaceWorld {
 			move.applyAxisAngle(Y_AXIS, this.yaw); // rotate into world space to match where you're facing
 			this.camera.position.addScaledVector(move, WALK_SPEED * dt);
 		}
+
+		this.updateChunks();
+
+		// Ground + grid follow the player. Snapped to whole grid squares so the lines stay put
+		// instead of sliding along with you (moving the grid by exactly one square looks like no move at all).
+		const groundX = Math.round(this.camera.position.x / GRID_SPACING) * GRID_SPACING;
+		const groundZ = Math.round(this.camera.position.z / GRID_SPACING) * GRID_SPACING;
+		this.ground.position.set(groundX, 0, groundZ);
+		this.grid.position.set(groundX, 0.01, groundZ);
 
 		// Standing inside the NPC's blue ring? (distance on the ground only, ignoring height)
 		const dx = this.camera.position.x - this.talkZoneCenter.x;
@@ -213,6 +287,9 @@ export class SurfaceWorld {
 		});
 
 		this.scene.clear(); // remove everything from the scene so enter() starts fresh
+		this.chunks.clear(); // meshes gone now, so drop records of them too
+		this.currentChunk = null;
+		this.hud.setSeed(null); // the seed belongs to this planet, so don't leave it up after leaving
 
 		this.renderer.domElement.removeEventListener('click', this.handleClick);
 		document.removeEventListener('mousemove', this.handleMouseMove);

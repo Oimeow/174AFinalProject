@@ -3,9 +3,11 @@
 
 const STYLE = `
 .hud { position: fixed; inset: 0; pointer-events: none; font-family: system-ui, sans-serif; color: #fff; }
-.hud-bar { display: flex; justify-content: space-between; align-items: center;
+.hud-bar { position: relative; display: flex; justify-content: space-between; align-items: center;
 	height: 40px; padding: 0 16px; background: rgba(0, 0, 0, 0.5);
 	font-size: 16px; font-weight: 600; letter-spacing: 0.05em; }
+.hud-seed { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); /* dead center of the bar */
+	font-size: 13px; opacity: 0.7; } /* smaller + dimmer: debug info, not gameplay info */
 .hud-prompt { position: absolute; left: 50%; bottom: 25%; transform: translateX(-50%);
 	padding: 8px 14px; border-radius: 6px; background: rgba(0, 0, 0, 0.6); font-size: 16px; font-weight: 600; }
 .hud-dialog-backdrop { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
@@ -25,6 +27,7 @@ export class Hud {
 			<style>${STYLE}</style>
 			<div class="hud-bar">
 				<span class="hud-planet"></span>
+				<span class="hud-seed" hidden></span>
 				<span class="hud-ram"></span>
 			</div>
 			<div class="hud-prompt" hidden></div>
@@ -36,6 +39,7 @@ export class Hud {
 		`;
 		this.planetEl = this.root.querySelector('.hud-planet');
 		this.ramEl = this.root.querySelector('.hud-ram');
+		this.seedEl = this.root.querySelector('.hud-seed');
 		this.promptEl = this.root.querySelector('.hud-prompt');
 		this.dialogEl = this.root.querySelector('.hud-dialog-backdrop');
 
@@ -60,6 +64,12 @@ export class Hud {
 	/** @param {string} name planet name shown on the left */
 	setPlanet(name) {
 		this.planetEl.textContent = `🪐 ${name}`;
+	}
+
+	/** @param {number|null} seed world seed shown in the middle (for debugging), or null to hide it */
+	setSeed(seed) {
+		this.seedEl.hidden = seed === null; // not !seed, since 0 is a valid seed
+		this.seedEl.textContent = `SEED ${seed}`;
 	}
 
 	/** @param {number} count RAM collected so far, shown on the right */
