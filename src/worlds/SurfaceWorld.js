@@ -6,11 +6,12 @@ import {
 	CHUNK_SIZE, VIEW_DISTANCE, CHUNK_MARGIN,
 	CITY_NOISE_SCALE, CITY_EMPTY_BELOW, CITY_FULL_ABOVE,
 	MAX_BUILDINGS_PER_CHUNK, BUILDING_MIN_WIDTH, BUILDING_MAX_WIDTH, BUILDING_MIN_HEIGHT, BUILDING_MAX_HEIGHT,
+	TARGET_RANGE,
 } from '../constants.js';
 import { SimplexNoise } from 'three/examples/jsm/math/SimplexNoise.js';
 import { createRandom, chunkSeed } from '../systems/random.js';
 import { createNpc, TALK_RADIUS } from '../models/npc.js';
-import { createBuilding, disposeBuilding } from '../models/building.js';
+import { createBuilding, disposeBuilding, setBuildingHighlight } from '../models/building.js';
 
 const Y_AXIS = new THREE.Vector3(0, 1, 0);
 const MAX_PITCH = Math.PI / 2 - 0.01; // slightly less than straight up/down so the view can't flip over
@@ -21,6 +22,8 @@ const GROUND_SIZE = (2 * VIEW_DISTANCE + 1) * CHUNK_SIZE; // covers every loaded
 
 /** Map key for a chunk, e.g. chunkKey(3, -2) -> "3,-2". */
 const chunkKey = (cx, cz) => `${cx},${cz}`;
+
+const SCREEN_CENTER = new THREE.Vector2(0, 0); // the crosshair, in Three.js screen coords (-1..1 on each axis, 0,0 = middle)
 
 // Used for any planet param that isn't passed in to enter().
 const DEFAULT_PARAMS = {
@@ -62,6 +65,11 @@ export class SurfaceWorld {
 		// separately from the model so game logic (chunks, collision, destruction) doesn't have to recompute objects.
 		this.chunks = new Map();
 		this.currentChunk = null; // key of the chunk the player is standing in
+
+		// Aiming: a ray shot from the camera through the crosshair. far = ignore anything past TARGET_RANGE.
+		this.raycaster = new THREE.Raycaster();
+		this.raycaster.far = TARGET_RANGE;
+		this.target = null; // building record under the crosshair, or null
 	}
 
 	/**
@@ -224,7 +232,9 @@ export class SurfaceWorld {
 			const model = createBuilding(width, depth, height, color, styleRng);
 			model.position.set(x, 0, z); // the model's feet are already at y = 0
 			this.scene.add(model);
-			chunk.buildings.push({ model, x, z, width, depth, height });
+			const building = { model, x, z, width, depth, height };
+			model.userData.building = building; // so a raycast hit on the model can find its record (same idea as the NPC's talkZone)
+			chunk.buildings.push(building);
 		}
 
 		this.chunks.set(chunkKey(cx, cz), chunk);
@@ -260,6 +270,7 @@ export class SurfaceWorld {
 		}
 
 		this.updateChunks();
+		this.updateTarget();
 
 		// Ground + grid follow the player. Snapped to whole grid squares so the lines stay put
 		// instead of sliding along with you (moving the grid by exactly one square looks like no move at all).
@@ -277,6 +288,26 @@ export class SurfaceWorld {
 		// 'YXZ' = turn (yaw) first, then tilt (pitch), so looking up/down never tips the horizon sideways.
 
 		this.camera.rotation.set(this.pitch, this.yaw, 0, 'YXZ');
+	}
+
+	/** Find the building under the crosshair (within TARGET_RANGE) and highlight it. */
+	updateTarget() {
+		// Every loaded building's model, to test the ray against.
+		const models = [];
+		for (const chunk of this.chunks.values()) {
+			for (const building of chunk.buildings) models.push(building.model);
+		}
+
+		this.raycaster.setFromCamera(SCREEN_CENTER, this.camera); // ray starts at the camera, points through the crosshair
+		// true = also test the parts inside each group. Hits come back sorted nearest first, so [0] is what you see.
+		const hit = this.raycaster.intersectObjects(models, true)[0];
+		// The ray hits a part (walls, roof...), its parent is the building's group, which holds the record.
+		const target = hit ? hit.object.parent.userData.building : null;
+
+		if (target === this.target) return; // still aiming at the same thing, nothing to change
+		if (this.target) setBuildingHighlight(this.target.model, false);
+		if (target) setBuildingHighlight(target.model, true);
+		this.target = target;
 	}
 
 	// Arrow functions so this still means the world when the browser calls them as event listeners.
@@ -327,6 +358,7 @@ export class SurfaceWorld {
 		this.scene.clear(); // remove everything from the scene so enter() starts fresh
 		this.chunks.clear(); // meshes gone now, so drop records of them too
 		this.currentChunk = null;
+		this.target = null;
 		this.hud.setSeed(null); // the seed belongs to this planet, so don't leave it up after leaving
 
 		this.renderer.domElement.removeEventListener('click', this.handleClick);

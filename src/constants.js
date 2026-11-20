@@ -26,3 +26,6 @@ export const BUILDING_MIN_WIDTH = 2;     // units (1 person)
 export const BUILDING_MAX_WIDTH = 8;     // units (4 people)
 export const BUILDING_MIN_HEIGHT = 2;    // units
 export const BUILDING_MAX_HEIGHT = 16;   // units (8 people)
+
+// destruction
+export const TARGET_RANGE = 25;          // how far away (units) you can aim at a building

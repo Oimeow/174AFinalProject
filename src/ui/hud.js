@@ -8,6 +8,8 @@ const STYLE = `
 	font-size: 16px; font-weight: 600; letter-spacing: 0.05em; }
 .hud-seed { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); /* dead center of the bar */
 	font-size: 13px; opacity: 0.7; } /* smaller + dimmer: debug info, not gameplay info */
+.hud-crosshair { position: absolute; left: 50%; top: 50%; width: 6px; height: 6px; transform: translate(-50%, -50%);
+	border-radius: 50%; background: #fff; box-shadow: 0 0 0 1.5px rgba(0, 0, 0, 0.6); } /* dark ring so it shows on white too */
 .hud-prompt { position: absolute; left: 50%; bottom: 25%; transform: translateX(-50%);
 	padding: 8px 14px; border-radius: 6px; background: rgba(0, 0, 0, 0.6); font-size: 16px; font-weight: 600; }
 .hud-dialog-backdrop { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
@@ -30,6 +32,7 @@ export class Hud {
 				<span class="hud-seed" hidden></span>
 				<span class="hud-ram"></span>
 			</div>
+			<div class="hud-crosshair"></div>
 			<div class="hud-prompt" hidden></div>
 			<div class="hud-dialog-backdrop" hidden>
 				<div class="hud-dialog">

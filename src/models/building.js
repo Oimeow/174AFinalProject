@@ -61,6 +61,18 @@ export function createBuilding(width, depth, height, color, styleRng) {
 }
 
 /**
+ * Make a building glow a little (or stop glowing), e.g. when the player is aiming at it.
+ * Uses the material's emissive color: light the surface gives off by itself, added on top of normal lighting.
+ * @param {THREE.Group} building from createBuilding()
+ * @param {boolean} on true to highlight, false to go back to normal
+ */
+export function setBuildingHighlight(building, on) {
+	building.traverse((obj) => {
+		if (obj.material) obj.material.emissive.setHex(on ? 0x444444 : 0x000000); // grey glow brightens any color; black = none
+	});
+}
+
+/**
  * Free a building's GPU memory. Only the materials, since the box geometry is shared by every building.
  * @param {THREE.Group} building from createBuilding()
  */
