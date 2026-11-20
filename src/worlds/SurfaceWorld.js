@@ -6,12 +6,13 @@ import {
 	CHUNK_SIZE, VIEW_DISTANCE, CHUNK_MARGIN,
 	CITY_NOISE_SCALE, CITY_EMPTY_BELOW, CITY_FULL_ABOVE,
 	MAX_BUILDINGS_PER_CHUNK, BUILDING_MIN_WIDTH, BUILDING_MAX_WIDTH, BUILDING_MIN_HEIGHT, BUILDING_MAX_HEIGHT,
-	TARGET_RANGE,
+	TARGET_RANGE, SHARD_COUNT,
 } from '../constants.js';
+import { pickShardSeeds, voronoiBox } from '../systems/fracture.js';
 import { SimplexNoise } from 'three/examples/jsm/math/SimplexNoise.js';
 import { createRandom, chunkSeed } from '../systems/random.js';
 import { createNpc, TALK_RADIUS } from '../models/npc.js';
-import { createBuilding, disposeBuilding, setBuildingHighlight } from '../models/building.js';
+import { createBuilding, disposeBuilding, setBuildingHighlight, showCracks } from '../models/building.js';
 
 const Y_AXIS = new THREE.Vector3(0, 1, 0);
 const MAX_PITCH = Math.PI / 2 - 0.01; // slightly less than straight up/down so the view can't flip over
@@ -70,6 +71,7 @@ export class SurfaceWorld {
 		this.raycaster = new THREE.Raycaster();
 		this.raycaster.far = TARGET_RANGE;
 		this.target = null; // building record under the crosshair, or null
+		this.targetPoint = null; // exact world point the crosshair ray hit on it
 	}
 
 	/**
@@ -303,6 +305,7 @@ export class SurfaceWorld {
 		const hit = this.raycaster.intersectObjects(models, true)[0];
 		// The ray hits a part (walls, roof...), its parent is the building's group, which holds the record.
 		const target = hit ? hit.object.parent.userData.building : null;
+		this.targetPoint = hit ? hit.point : null; // updated every frame, even on the same building, for shatter()
 
 		if (target === this.target) return; // still aiming at the same thing, nothing to change
 		if (this.target) setBuildingHighlight(this.target.model, false);
@@ -312,8 +315,30 @@ export class SurfaceWorld {
 
 	// Arrow functions so this still means the world when the browser calls them as event listeners.
 	handleClick = () => {
-		this.renderer.domElement.requestPointerLock(); // hides cursor, gives raw mouse movement. Esc releases.
+		if (document.pointerLockElement !== this.renderer.domElement) {
+			this.renderer.domElement.requestPointerLock(); // first click: hides cursor, gives raw mouse movement. Esc releases.
+			return;
+		}
+		// Mouse already captured: a click breaks whatever you're aiming at (once; already-cracked buildings are skipped).
+		if (this.target && !this.target.shards) this.shatter(this.target, this.targetPoint);
 	};
+
+	/**
+	 * Break a building into shards around the spot that got hit. For now it only draws the crack lines;
+	 * the shards are saved on the record so a physics step can make them fall later.
+	 * @param {object} building record from this.chunks
+	 * @param {THREE.Vector3} worldPoint where the crosshair ray hit it
+	 */
+	shatter(building, worldPoint) {
+		// Shard math happens in the building's own space (feet at 0,0,0), same as its parts.
+		const impact = building.model.worldToLocal(worldPoint.clone()); // clone: worldToLocal overwrites what it's given
+		// The walls' box. The roof slab/unit aren't broken up (yet).
+		const min = new THREE.Vector3(-building.width / 2, 0, -building.depth / 2);
+		const max = new THREE.Vector3(building.width / 2, building.height, building.depth / 2);
+
+		building.shards = voronoiBox(min, max, pickShardSeeds(min, max, impact, SHARD_COUNT));
+		showCracks(building.model, building.shards);
+	}
 
 	handleMouseMove = (event) => {
 		if (document.pointerLockElement !== this.renderer.domElement) return; // only look while mouse is captured
@@ -359,6 +384,7 @@ export class SurfaceWorld {
 		this.chunks.clear(); // meshes gone now, so drop records of them too
 		this.currentChunk = null;
 		this.target = null;
+		this.targetPoint = null;
 		this.hud.setSeed(null); // the seed belongs to this planet, so don't leave it up after leaving
 
 		this.renderer.domElement.removeEventListener('click', this.handleClick);

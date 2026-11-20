@@ -29,3 +29,4 @@ export const BUILDING_MAX_HEIGHT = 16;   // units (8 people)
 
 // destruction
 export const TARGET_RANGE = 25;          // how far away (units) you can aim at a building
+export const SHARD_COUNT = 30;           // pieces a building breaks into

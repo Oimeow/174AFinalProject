@@ -68,16 +68,49 @@ export function createBuilding(width, depth, height, color, styleRng) {
  */
 export function setBuildingHighlight(building, on) {
 	building.traverse((obj) => {
-		if (obj.material) obj.material.emissive.setHex(on ? 0x444444 : 0x000000); // grey glow brightens any color; black = none
+		if (obj.isMesh) obj.material.emissive.setHex(on ? 0x444444 : 0x000000); // grey glow brightens any color; black = none
 	});
 }
 
 /**
- * Free a building's GPU memory. Only the materials, since the box geometry is shared by every building.
+ * Draw the shard edges on a building as dark crack lines.
+ * @param {THREE.Group} building from createBuilding()
+ * @param {THREE.Vector3[][][]} shards from voronoiBox(), in the building's own space
+ */
+export function showCracks(building, shards) {
+	// LineSegments draws a separate line for every pair of points: [a, b, c, d] -> a-b and c-d.
+	const points = [];
+	for (const shard of shards) {
+		for (const face of shard) {
+			for (let i = 0; i < face.length; i++) points.push(face[i], face[(i + 1) % face.length]); // each edge of the loop
+		}
+	}
+	const cracks = new THREE.LineSegments(
+		new THREE.BufferGeometry().setFromPoints(points),
+		new THREE.LineBasicMaterial({ color: 0x222222 })
+	);
+	building.add(cracks);
+
+	// The cracks on the outside lie exactly on the wall surface, so walls and lines would flicker (z-fighting).
+	// polygonOffset nudges the building's faces a hair away from the camera in the depth test, so lines on the
+	// surface win. Lines inside the building stay hidden behind the walls.
+	building.traverse((obj) => {
+		if (obj.isMesh) {
+			obj.material.polygonOffset = true;
+			obj.material.polygonOffsetFactor = 1;
+			obj.material.polygonOffsetUnits = 1;
+		}
+	});
+}
+
+/**
+ * Free a building's GPU memory: materials, plus the crack lines' geometry if it has any.
+ * The box geometry is shared by every building, so it stays.
  * @param {THREE.Group} building from createBuilding()
  */
 export function disposeBuilding(building) {
 	building.traverse((obj) => {
+		if (obj.geometry && obj.geometry !== BOX) obj.geometry.dispose(); // only the cracks have their own geometry
 		if (obj.material) obj.material.dispose(); // parts share materials; disposing one twice is harmless
 	});
 }
