@@ -10,6 +10,7 @@ import {
 import { SimplexNoise } from 'three/examples/jsm/math/SimplexNoise.js';
 import { createRandom, chunkSeed } from '../systems/random.js';
 import { createNpc, TALK_RADIUS } from '../models/npc.js';
+import { createBuilding, disposeBuilding } from '../models/building.js';
 
 const Y_AXIS = new THREE.Vector3(0, 1, 0);
 const MAX_PITCH = Math.PI / 2 - 0.01; // slightly less than straight up/down so the view can't flip over
@@ -25,7 +26,15 @@ const chunkKey = (cx, cz) => `${cx},${cz}`;
 const DEFAULT_PARAMS = {
 	groundColor: 0x4e7a0b, // brown-greenish
 	skyColor: 0x87ceeb, //sky blue
-	buildingColor: 0x8a8f99, // grey
+	// Bright toy-plastic colors; each building picks one. A planet can pass its own list (e.g. all reds for a desert world).
+	buildingColors: [
+		0xe03c31, // red
+		0x2f6fd6, // blue
+		0xf2c230, // yellow
+		0x3fa34d, // green
+		0xf08a24, // orange
+		0xf2f2f2, // white
+	],
 	seed: 1, // same seed -> same building layout
 	name: 'PLANET', // shown in the HUD
 };
@@ -49,8 +58,8 @@ export class SurfaceWorld {
 		this.keys = new Set(); // codes of keys currently held down, e.g. 'KeyW'
 
 		// Loaded chunks, keyed by chunkKey(cx, cz). Each is { cx, cz, buildings }, where buildings holds
-		// { mesh, x, z, width, depth, height }. x/z is the footprint center on the ground, numbers are kept
-		// separately from the mesh so game logic (chunks, collision, destruction) doesn't have to recompute objects.
+		// { model, x, z, width, depth, height }. x/z is the footprint center on the ground, numbers are kept
+		// separately from the model so game logic (chunks, collision, destruction) doesn't have to recompute objects.
 		this.chunks = new Map();
 		this.currentChunk = null; // key of the chunk the player is standing in
 	}
@@ -96,9 +105,6 @@ export class SurfaceWorld {
 
 		this.grid.position.y = 0.01; // just above the ground so the two don't flicker (z-fighting hehe)
 		this.scene.add(this.grid);
-
-		// One 1x1x1 box shared by every building; each mesh scales it. Made once here, not per chunk.
-		this.buildingGeometry = new THREE.BoxGeometry(1, 1, 1);
 
 		// Smooth noise that decides where the cities are. SimplexNoise shuffles itself with whatever
 		// .random() we hand it, so seeding that with the planet seed gives every planet its own city map.
@@ -175,9 +181,13 @@ export class SurfaceWorld {
 	 * @param {number} cz chunk row
 	 */
 	loadChunk(cx, cz) {
-		const random = createRandom(chunkSeed(this.planet.seed, cx, cz));
-		const between = (min, max) => min + random() * (max - min); // random number in [min, max)
-		const baseColor = new THREE.Color(this.planet.buildingColor);
+		const seed = chunkSeed(this.planet.seed, cx, cz);
+		const layoutRng = createRandom(seed); // where buildings go and how big (Rng = random number generator)
+		// Looks (roof details etc.) get their own stream. If they drew from layoutRng, every style draw would shift
+		// the numbers the *next* building gets, so tweaking how buildings look would move the whole city around.
+		const styleRng = createRandom(seed + 1);
+		const between = (min, max) => min + layoutRng() * (max - min); // random number in [min, max)
+		const palette = this.planet.buildingColors;
 
 		// This chunk's square of ground, shrunk by the margin on every side so no building pokes into a neighbor.
 		const minX = cx * CHUNK_SIZE + CHUNK_MARGIN;
@@ -209,12 +219,12 @@ export class SurfaceWorld {
 			const nearestZ = THREE.MathUtils.clamp(0, z - depth / 2, z + depth / 2);
 			if (Math.hypot(nearestX, nearestZ) < SPAWN_CLEAR_RADIUS) continue; // too close, try another spot
 
-			const color = baseColor.clone().offsetHSL(0, 0, (random() - 0.5) * 0.2); // a bit lighter/darker
-			const mesh = new THREE.Mesh(this.buildingGeometry, new THREE.MeshPhongMaterial({ color }));
-			mesh.scale.set(width, height, depth);
-			mesh.position.set(x, height / 2, z); // box is centered on its middle, so lift it by half its height
-			this.scene.add(mesh);
-			chunk.buildings.push({ mesh, x, z, width, depth, height });
+			// Pick one palette color. random * length gives 0..5.99, floor makes it a whole index 0..5, each equally likely.
+			const color = new THREE.Color(palette[Math.floor(styleRng() * palette.length)]);
+			const model = createBuilding(width, depth, height, color, styleRng);
+			model.position.set(x, 0, z); // the model's feet are already at y = 0
+			this.scene.add(model);
+			chunk.buildings.push({ model, x, z, width, depth, height });
 		}
 
 		this.chunks.set(chunkKey(cx, cz), chunk);
@@ -226,8 +236,8 @@ export class SurfaceWorld {
 	 */
 	unloadChunk(key) {
 		for (const building of this.chunks.get(key).buildings) {
-			this.scene.remove(building.mesh);
-			building.mesh.material.dispose(); // each building has its own material; the geometry is shared, so leave it
+			this.scene.remove(building.model);
+			disposeBuilding(building.model);
 		}
 		this.chunks.delete(key);
 	}
