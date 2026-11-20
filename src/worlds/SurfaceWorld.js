@@ -4,8 +4,10 @@ import * as THREE from 'three';
 import {
 	EYE_HEIGHT, WALK_SPEED, MOUSE_SENSITIVITY,
 	CHUNK_SIZE, VIEW_DISTANCE, CHUNK_MARGIN,
-	BUILDINGS_PER_CHUNK, BUILDING_MIN_WIDTH, BUILDING_MAX_WIDTH, BUILDING_MIN_HEIGHT, BUILDING_MAX_HEIGHT,
+	CITY_NOISE_SCALE, CITY_EMPTY_BELOW, CITY_FULL_ABOVE,
+	MAX_BUILDINGS_PER_CHUNK, BUILDING_MIN_WIDTH, BUILDING_MAX_WIDTH, BUILDING_MIN_HEIGHT, BUILDING_MAX_HEIGHT,
 } from '../constants.js';
+import { SimplexNoise } from 'three/examples/jsm/math/SimplexNoise.js';
 import { createRandom, chunkSeed } from '../systems/random.js';
 import { createNpc, TALK_RADIUS } from '../models/npc.js';
 
@@ -98,6 +100,10 @@ export class SurfaceWorld {
 		// One 1x1x1 box shared by every building; each mesh scales it. Made once here, not per chunk.
 		this.buildingGeometry = new THREE.BoxGeometry(1, 1, 1);
 
+		// Smooth noise that decides where the cities are. SimplexNoise shuffles itself with whatever
+		// .random() we hand it, so seeding that with the planet seed gives every planet its own city map.
+		this.cityNoise = new SimplexNoise({ random: createRandom(planet.seed) });
+
 		this.npc = createNpc();
 		this.npc.position.copy(NPC_POSITION);
 		this.npc.rotation.y = Math.atan2(-NPC_POSITION.x, -NPC_POSITION.z); // turn to face the spawn point (origin)
@@ -149,6 +155,20 @@ export class SurfaceWorld {
 	}
 
 	/**
+	 * How built-up the city is at a spot on the ground: 0 = open land, 1 = full downtown.
+	 * Nearby spots give similar values, so cities fade in and out smoothly instead of being random static.
+	 * @param {number} x world x
+	 * @param {number} z world z
+	 * @returns {number} density in [0, 1]
+	 */
+	cityDensity(x, z) {
+		const n = this.cityNoise.noise(x / CITY_NOISE_SCALE, z / CITY_NOISE_SCALE); // roughly -1..1
+		// smoothstep: 0 below EMPTY, 1 above FULL, an S-curve in between. Without it most of the world would be
+		// "medium" (noise hangs around 0); this pushes it toward clear cities and clear open land.
+		return THREE.MathUtils.smoothstep(n, CITY_EMPTY_BELOW, CITY_FULL_ABOVE);
+	}
+
+	/**
 	 * Build one chunk's buildings. Its random generator is seeded from the planet seed + the chunk's coords,
 	 * so a chunk always comes out the same, no matter what order chunks load in. Buildings may overlap for now.
 	 * @param {number} cx chunk column
@@ -164,17 +184,25 @@ export class SurfaceWorld {
 		const minZ = cz * CHUNK_SIZE + CHUNK_MARGIN;
 		const span = CHUNK_SIZE - 2 * CHUNK_MARGIN; // usable side length
 
+		// How many buildings this chunk gets, from the city density at its center.
+		const centerDensity = this.cityDensity((cx + 0.5) * CHUNK_SIZE, (cz + 0.5) * CHUNK_SIZE);
+		const buildingCount = Math.round(centerDensity * MAX_BUILDINGS_PER_CHUNK);
+
 		const chunk = { cx, cz, buildings: [] };
 
 		// Cap the attempts so a crowded chunk can't loop forever if spots keep getting rejected.
-		for (let attempt = 0; attempt < BUILDINGS_PER_CHUNK * 10 && chunk.buildings.length < BUILDINGS_PER_CHUNK; attempt++) {
+		for (let attempt = 0; attempt < buildingCount * 10 && chunk.buildings.length < buildingCount; attempt++) {
 			const width = between(BUILDING_MIN_WIDTH, BUILDING_MAX_WIDTH);   // along x
 			const depth = between(BUILDING_MIN_WIDTH, BUILDING_MAX_WIDTH);   // along z
-			const height = between(BUILDING_MIN_HEIGHT, BUILDING_MAX_HEIGHT);
 
 			// Center point, chosen so the whole footprint stays inside the usable square.
 			const x = between(minX + width / 2, minX + span - width / 2);
 			const z = between(minZ + depth / 2, minZ + span - depth / 2);
+
+			// Taller toward the middle of a city: the tallest allowed height grows with the density right here
+			// (sampled per building, not per chunk, so heights don't jump at chunk edges).
+			const tallest = THREE.MathUtils.lerp(BUILDING_MIN_HEIGHT * 2, BUILDING_MAX_HEIGHT, this.cityDensity(x, z));
+			const height = between(BUILDING_MIN_HEIGHT, tallest);
 
 			// Distance from spawn (the origin) to the nearest point of this footprint.
 			const nearestX = THREE.MathUtils.clamp(0, x - width / 2, x + width / 2);
