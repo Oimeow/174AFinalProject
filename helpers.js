@@ -127,24 +127,21 @@ export function orbit(object, distance, axis, velocity, timer) {
 
 /**
  * Collision detection between two objects using bounding boxes
- * @param {THREE.Mesh} object1 one item
- * @param {THREE.Mesh} object2 another item
+ * @param {THREE.Object3D} object1 one item
+ * @param {THREE.Object3D} object2 another item
  * @returns {boolean} 'true' or 'false'
  */
 export function isColliding(object1, object2) {
+
 	object1.updateMatrixWorld(true);
 	object2.updateMatrixWorld(true);
 
-    let helper1 = new THREE.Box3Helper(object1);
-	let helper2 = new THREE.Box3Helper(object2);
+	let bb1 = new THREE.Box3().setFromObject(object1);
+	let bb2 = new THREE.Box3().setFromObject(object2);
 
-	let bb1 = new THREE.Box3().setFromObject(helper1);
-	let bb2 = new THREE.Box3().setFromObject(helper2);
-
-	if (bb1.intersectsBox(bb2))
-		console.log("Crash");
-
-	// TODO inconsistent collision detection (i.e. not working in animate() loop)
-
+	if (bb1.intersectsBox(bb2)) {
+		return true;
+	}
+	return false;
 
 }
