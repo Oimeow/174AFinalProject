@@ -1,0 +1,403 @@
+// 2d infinite terrain world
+
+import * as THREE from 'three';
+import {
+	EYE_HEIGHT, WALK_SPEED, MOUSE_SENSITIVITY,
+	CHUNK_SIZE, VIEW_DISTANCE, CHUNK_MARGIN,
+	CITY_NOISE_SCALE, CITY_EMPTY_BELOW, CITY_FULL_ABOVE,
+	MAX_BUILDINGS_PER_CHUNK, BUILDING_MIN_WIDTH, BUILDING_MAX_WIDTH, BUILDING_MIN_HEIGHT, BUILDING_MAX_HEIGHT,
+	TARGET_RANGE, SHARD_COUNT,
+} from '../constants.js';
+import { pickShardSeeds, voronoiBox } from '../systems/fracture.js';
+import { SimplexNoise } from 'three/examples/jsm/math/SimplexNoise.js';
+import { createRandom, chunkSeed } from '../systems/random.js';
+import { createNpc, TALK_RADIUS } from '../models/npc.js';
+import { createBuilding, disposeBuilding, setBuildingHighlight, showCracks } from '../models/building.js';
+
+const Y_AXIS = new THREE.Vector3(0, 1, 0);
+const MAX_PITCH = Math.PI / 2 - 0.01; // slightly less than straight up/down so the view can't flip over
+const SPAWN_CLEAR_RADIUS = 8; // no buildings this close to the center, so you never spawn inside one (also covers the NPC)
+const NPC_POSITION = new THREE.Vector3(5, 0, -5); // in front of spawn, off to the right
+const GRID_SPACING = 2; // visual only distance between the ground grid lines
+const GROUND_SIZE = (2 * VIEW_DISTANCE + 1) * CHUNK_SIZE; // covers every loaded chunk (5 chunks across = 160 units)
+
+/** Map key for a chunk, e.g. chunkKey(3, -2) -> "3,-2". */
+const chunkKey = (cx, cz) => `${cx},${cz}`;
+
+const SCREEN_CENTER = new THREE.Vector2(0, 0); // the crosshair, in Three.js screen coords (-1..1 on each axis, 0,0 = middle)
+
+// Used for any planet param that isn't passed in to enter().
+const DEFAULT_PARAMS = {
+	groundColor: 0x4e7a0b, // brown-greenish
+	skyColor: 0x87ceeb, //sky blue
+	// Bright toy-plastic colors; each building picks one. A planet can pass its own list (e.g. all reds for a desert world).
+	buildingColors: [
+		0xe03c31, // red
+		0x2f6fd6, // blue
+		0xf2c230, // yellow
+		0x3fa34d, // green
+		0xf08a24, // orange
+		0xf2f2f2, // white
+	],
+	seed: 1, // same seed -> same building layout
+	name: 'PLANET', // shown in the HUD
+};
+
+export class SurfaceWorld {
+
+	/**
+	 * @param {THREE.WebGLRenderer} renderer
+	 * @param {import('../ui/hud.js').Hud} hud shared HUD, owned by the page (not the world)
+	 */
+
+	constructor(renderer, hud) {
+		this.renderer = renderer;
+		this.hud = hud;
+		this.scene = new THREE.Scene();
+		this.camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+
+		this.yaw = 0;   // turn left/right, radians around world Y
+		this.pitch = 0; // look up/down, radians around the camera's X
+
+		this.keys = new Set(); // codes of keys currently held down, e.g. 'KeyW'
+
+		// Loaded chunks, keyed by chunkKey(cx, cz). Each is { cx, cz, buildings }, where buildings holds
+		// { model, x, z, width, depth, height }. x/z is the footprint center on the ground, numbers are kept
+		// separately from the model so game logic (chunks, collision, destruction) doesn't have to recompute objects.
+		this.chunks = new Map();
+		this.currentChunk = null; // key of the chunk the player is standing in
+
+		// Aiming: a ray shot from the camera through the crosshair. far = ignore anything past TARGET_RANGE.
+		this.raycaster = new THREE.Raycaster();
+		this.raycaster.far = TARGET_RANGE;
+		this.target = null; // building record under the crosshair, or null
+		this.targetPoint = null; // exact world point the crosshair ray hit on it
+	}
+
+	/**
+	 * Build the world. Called when the player lands on a planet.
+	 * @param {object} params planet settings - missing fields fall back to DEFAULT_PARAMS
+	 */
+
+	enter(params = {}) {
+		const planet = { ...DEFAULT_PARAMS, ...params }; // defaults - ... in js just means use params defined above, overridden by whatever was passed in
+		this.planet = planet;
+		this.hud.setPlanet(planet.name);
+		this.hud.setSeed(planet.seed);
+
+		this.scene.background = new THREE.Color(planet.skyColor);
+		// Fully fogged by the edge of the loaded area, so chunks popping in/out out there are never seen.
+		this.scene.fog = new THREE.Fog(planet.skyColor, 20, VIEW_DISTANCE * CHUNK_SIZE);
+
+		// Soft fill light: sky color from above, ground color bounced from below.
+		const hemiLight = new THREE.HemisphereLight(planet.skyColor, planet.groundColor, 0.6);
+
+		// "Sun": one direction for the whole world, gives objects a lit side and a dark side.
+		const sun = new THREE.DirectionalLight(0xffffff, 1.5); 
+
+		sun.position.set(30, 50, 20); // TODO: replace with relative position to star globally
+
+		this.scene.add(hemiLight, sun);
+
+		// The ground isn't infinite, it just follows the player around (see update()).
+		this.ground = new THREE.Mesh(
+			new THREE.PlaneGeometry(GROUND_SIZE, GROUND_SIZE),
+			new THREE.MeshPhongMaterial({ color: planet.groundColor })
+		);
+
+		this.ground.rotation.x = -Math.PI / 2; // PlaneGeometry faces +Z by default; lay it flat facing +Y
+		this.scene.add(this.ground);
+
+		// Faint grid so you can tell you're moving on untextured floor.
+		this.grid = new THREE.GridHelper(GROUND_SIZE, GROUND_SIZE / GRID_SPACING, 0x000000, 0x000000);
+		this.grid.material.transparent = true;
+		this.grid.material.opacity = 0.15;
+
+		this.grid.position.y = 0.01; // just above the ground so the two don't flicker (z-fighting hehe)
+		this.scene.add(this.grid);
+
+		// Smooth noise that decides where the cities are. SimplexNoise shuffles itself with whatever
+		// .random() we hand it, so seeding that with the planet seed gives every planet its own city map.
+		this.cityNoise = new SimplexNoise({ random: createRandom(planet.seed) });
+
+		this.npc = createNpc();
+		this.npc.position.copy(NPC_POSITION);
+		this.npc.rotation.y = Math.atan2(-NPC_POSITION.x, -NPC_POSITION.z); // turn to face the spawn point (origin)
+		this.scene.add(this.npc);
+		this.talkZoneCenter = this.npc.userData.talkZone.getWorldPosition(new THREE.Vector3()); // NPC never moves, so compute once
+		this.inTalkZone = false;
+
+		this.camera.position.set(0, EYE_HEIGHT, 0); //set start position as center of map, no need to change later
+
+		this.yaw = 0;
+		this.pitch = 0;
+
+		this.currentChunk = null; // forces updateChunks() to load the starting area
+		this.updateChunks();
+
+		this.renderer.domElement.addEventListener('click', this.handleClick);
+		document.addEventListener('mousemove', this.handleMouseMove);
+		window.addEventListener('keydown', this.handleKeyDown);
+		window.addEventListener('keyup', this.handleKeyUp);
+		window.addEventListener('blur', this.handleBlur);
+	}
+
+	/**
+	 * Load every chunk within VIEW_DISTANCE of the player and unload the rest.
+	 * Cheap to call every frame: it returns right away unless the player crossed into a new chunk.
+	 */
+	updateChunks() {
+		// Which chunk the player is in. floor (not round/truncate) so -0.5 -> chunk -1, not 0.
+		const cx = Math.floor(this.camera.position.x / CHUNK_SIZE);
+		const cz = Math.floor(this.camera.position.z / CHUNK_SIZE);
+		const key = chunkKey(cx, cz);
+		if (key === this.currentChunk) return; // same chunk as last frame, nothing to do
+		this.currentChunk = key;
+
+		// Load the square of chunks around the player, remembering which ones should exist.
+		const wanted = new Set();
+		for (let dx = -VIEW_DISTANCE; dx <= VIEW_DISTANCE; dx++) {
+			for (let dz = -VIEW_DISTANCE; dz <= VIEW_DISTANCE; dz++) {
+				const k = chunkKey(cx + dx, cz + dz);
+				wanted.add(k);
+				if (!this.chunks.has(k)) this.loadChunk(cx + dx, cz + dz);
+			}
+		}
+
+		// Anything loaded that's no longer in that square is too far away now.
+		for (const k of this.chunks.keys()) {
+			if (!wanted.has(k)) this.unloadChunk(k);
+		}
+	}
+
+	/**
+	 * How built-up the city is at a spot on the ground: 0 = open land, 1 = full downtown.
+	 * Nearby spots give similar values, so cities fade in and out smoothly instead of being random static.
+	 * @param {number} x world x
+	 * @param {number} z world z
+	 * @returns {number} density in [0, 1]
+	 */
+	cityDensity(x, z) {
+		const n = this.cityNoise.noise(x / CITY_NOISE_SCALE, z / CITY_NOISE_SCALE); // roughly -1..1
+		// smoothstep: 0 below EMPTY, 1 above FULL, an S-curve in between. Without it most of the world would be
+		// "medium" (noise hangs around 0); this pushes it toward clear cities and clear open land.
+		return THREE.MathUtils.smoothstep(n, CITY_EMPTY_BELOW, CITY_FULL_ABOVE);
+	}
+
+	/**
+	 * Build one chunk's buildings. Its random generator is seeded from the planet seed + the chunk's coords,
+	 * so a chunk always comes out the same, no matter what order chunks load in. Buildings may overlap for now.
+	 * @param {number} cx chunk column
+	 * @param {number} cz chunk row
+	 */
+	loadChunk(cx, cz) {
+		const seed = chunkSeed(this.planet.seed, cx, cz);
+		const layoutRng = createRandom(seed); // where buildings go and how big (Rng = random number generator)
+		// Looks (roof details etc.) get their own stream. If they drew from layoutRng, every style draw would shift
+		// the numbers the *next* building gets, so tweaking how buildings look would move the whole city around.
+		const styleRng = createRandom(seed + 1);
+		const between = (min, max) => min + layoutRng() * (max - min); // random number in [min, max)
+		const palette = this.planet.buildingColors;
+
+		// This chunk's square of ground, shrunk by the margin on every side so no building pokes into a neighbor.
+		const minX = cx * CHUNK_SIZE + CHUNK_MARGIN;
+		const minZ = cz * CHUNK_SIZE + CHUNK_MARGIN;
+		const span = CHUNK_SIZE - 2 * CHUNK_MARGIN; // usable side length
+
+		// How many buildings this chunk gets, from the city density at its center.
+		const centerDensity = this.cityDensity((cx + 0.5) * CHUNK_SIZE, (cz + 0.5) * CHUNK_SIZE);
+		const buildingCount = Math.round(centerDensity * MAX_BUILDINGS_PER_CHUNK);
+
+		const chunk = { cx, cz, buildings: [] };
+
+		// Cap the attempts so a crowded chunk can't loop forever if spots keep getting rejected.
+		for (let attempt = 0; attempt < buildingCount * 10 && chunk.buildings.length < buildingCount; attempt++) {
+			const width = between(BUILDING_MIN_WIDTH, BUILDING_MAX_WIDTH);   // along x
+			const depth = between(BUILDING_MIN_WIDTH, BUILDING_MAX_WIDTH);   // along z
+
+			// Center point, chosen so the whole footprint stays inside the usable square.
+			const x = between(minX + width / 2, minX + span - width / 2);
+			const z = between(minZ + depth / 2, minZ + span - depth / 2);
+
+			// Taller toward the middle of a city: the tallest allowed height grows with the density right here
+			// (sampled per building, not per chunk, so heights don't jump at chunk edges).
+			const tallest = THREE.MathUtils.lerp(BUILDING_MIN_HEIGHT * 2, BUILDING_MAX_HEIGHT, this.cityDensity(x, z));
+			const height = between(BUILDING_MIN_HEIGHT, tallest);
+
+			// Distance from spawn (the origin) to the nearest point of this footprint.
+			const nearestX = THREE.MathUtils.clamp(0, x - width / 2, x + width / 2);
+			const nearestZ = THREE.MathUtils.clamp(0, z - depth / 2, z + depth / 2);
+			if (Math.hypot(nearestX, nearestZ) < SPAWN_CLEAR_RADIUS) continue; // too close, try another spot
+
+			// Pick one palette color. random * length gives 0..5.99, floor makes it a whole index 0..5, each equally likely.
+			const color = new THREE.Color(palette[Math.floor(styleRng() * palette.length)]);
+			const model = createBuilding(width, depth, height, color, styleRng);
+			model.position.set(x, 0, z); // the model's feet are already at y = 0
+			this.scene.add(model);
+			const building = { model, x, z, width, depth, height };
+			model.userData.building = building; // so a raycast hit on the model can find its record (same idea as the NPC's talkZone)
+			chunk.buildings.push(building);
+		}
+
+		this.chunks.set(chunkKey(cx, cz), chunk);
+	}
+
+	/**
+	 * Remove a chunk's buildings from the scene and free their GPU memory.
+	 * @param {string} key the chunk's chunkKey()
+	 */
+	unloadChunk(key) {
+		for (const building of this.chunks.get(key).buildings) {
+			this.scene.remove(building.model);
+			disposeBuilding(building.model);
+		}
+		this.chunks.delete(key);
+	}
+
+	/** @param {number} dt seconds since last frame */
+
+	update(dt) {
+
+		// WASD as a direction relative to the camera, where -Z is forward and +X is right.
+		const move = new THREE.Vector3();
+		if (this.keys.has('KeyW')) move.z -= 1;
+		if (this.keys.has('KeyS')) move.z += 1;
+		if (this.keys.has('KeyA')) move.x -= 1;
+		if (this.keys.has('KeyD')) move.x += 1;
+
+		if (move.lengthSq() > 0 && !this.hud.isDialogOpen) { // no walking while the dialog is up
+			move.normalize(); // so diagonals aren't faster
+			move.applyAxisAngle(Y_AXIS, this.yaw); // rotate into world space to match where you're facing
+			this.camera.position.addScaledVector(move, WALK_SPEED * dt);
+		}
+
+		this.updateChunks();
+		this.updateTarget();
+
+		// Ground + grid follow the player. Snapped to whole grid squares so the lines stay put
+		// instead of sliding along with you (moving the grid by exactly one square looks like no move at all).
+		const groundX = Math.round(this.camera.position.x / GRID_SPACING) * GRID_SPACING;
+		const groundZ = Math.round(this.camera.position.z / GRID_SPACING) * GRID_SPACING;
+		this.ground.position.set(groundX, 0, groundZ);
+		this.grid.position.set(groundX, 0.01, groundZ);
+
+		// Standing inside the NPC's blue ring? (distance on the ground only, ignoring height)
+		const dx = this.camera.position.x - this.talkZoneCenter.x;
+		const dz = this.camera.position.z - this.talkZoneCenter.z;
+		this.inTalkZone = Math.hypot(dx, dz) < TALK_RADIUS;
+		this.hud.setPrompt(this.inTalkZone && !this.hud.isDialogOpen ? 'Press E to talk' : null);
+
+		// 'YXZ' = turn (yaw) first, then tilt (pitch), so looking up/down never tips the horizon sideways.
+
+		this.camera.rotation.set(this.pitch, this.yaw, 0, 'YXZ');
+	}
+
+	/** Find the building under the crosshair (within TARGET_RANGE) and highlight it. */
+	updateTarget() {
+		// Every loaded building's model, to test the ray against.
+		const models = [];
+		for (const chunk of this.chunks.values()) {
+			for (const building of chunk.buildings) models.push(building.model);
+		}
+
+		this.raycaster.setFromCamera(SCREEN_CENTER, this.camera); // ray starts at the camera, points through the crosshair
+		// true = also test the parts inside each group. Hits come back sorted nearest first, so [0] is what you see.
+		const hit = this.raycaster.intersectObjects(models, true)[0];
+		// The ray hits a part (walls, roof...), its parent is the building's group, which holds the record.
+		const target = hit ? hit.object.parent.userData.building : null;
+		this.targetPoint = hit ? hit.point : null; // updated every frame, even on the same building, for shatter()
+
+		if (target === this.target) return; // still aiming at the same thing, nothing to change
+		if (this.target) setBuildingHighlight(this.target.model, false);
+		if (target) setBuildingHighlight(target.model, true);
+		this.target = target;
+	}
+
+	// Arrow functions so this still means the world when the browser calls them as event listeners.
+	handleClick = () => {
+		if (document.pointerLockElement !== this.renderer.domElement) {
+			this.renderer.domElement.requestPointerLock(); // first click: hides cursor, gives raw mouse movement. Esc releases.
+			return;
+		}
+		// Mouse already captured: a click breaks whatever you're aiming at (once; already-cracked buildings are skipped).
+		if (this.target && !this.target.shards) this.shatter(this.target, this.targetPoint);
+	};
+
+	/**
+	 * Break a building into shards around the spot that got hit. For now it only draws the crack lines;
+	 * the shards are saved on the record so a physics step can make them fall later.
+	 * @param {object} building record from this.chunks
+	 * @param {THREE.Vector3} worldPoint where the crosshair ray hit it
+	 */
+	shatter(building, worldPoint) {
+		// Shard math happens in the building's own space (feet at 0,0,0), same as its parts.
+		const impact = building.model.worldToLocal(worldPoint.clone()); // clone: worldToLocal overwrites what it's given
+		// The walls' box. The roof slab/unit aren't broken up (yet).
+		const min = new THREE.Vector3(-building.width / 2, 0, -building.depth / 2);
+		const max = new THREE.Vector3(building.width / 2, building.height, building.depth / 2);
+
+		building.shards = voronoiBox(min, max, pickShardSeeds(min, max, impact, SHARD_COUNT));
+		showCracks(building.model, building.shards);
+	}
+
+	handleMouseMove = (event) => {
+		if (document.pointerLockElement !== this.renderer.domElement) return; // only look while mouse is captured
+
+		// Mouse right -> turn right (negative yaw). Mouse up -> look up (positive pitch).
+		this.yaw -= event.movementX * MOUSE_SENSITIVITY;
+		this.pitch -= event.movementY * MOUSE_SENSITIVITY;
+		this.pitch = THREE.MathUtils.clamp(this.pitch, -MAX_PITCH, MAX_PITCH);
+	};
+
+	// event.code is the physical key, so WASD works on any keyboard layout hopefully but everyone should be on WASD so it's chill
+	handleKeyDown = (event) => {
+		this.keys.add(event.code);
+		if (event.code === 'KeyE' && !event.repeat && this.inTalkZone && !this.hud.isDialogOpen) {
+			this.openTalk();
+		}
+	};
+	handleKeyUp = (event) => this.keys.delete(event.code);
+	handleBlur = () => this.keys.clear(); // if window lost focus: forget held keys so you don't keep walking
+
+	/** Open the NPC dialog: free the mouse so the box can be clicked; closing it puts you back in the game. */
+	openTalk() {
+		this.keys.clear(); // stop walking
+		document.exitPointerLock();
+		this.hud.openDialog(() => this.renderer.domElement.requestPointerLock());
+	}
+
+	/** Tear down the world and free GPU memory. Called when leaving the planet. */
+	exit() {
+		// Three.js doesn't free GPU memory on its own; every geometry and material must be disposed.
+		this.scene.traverse((obj) => {
+			if (obj.geometry) obj.geometry.dispose();
+
+			// A mesh can have one material or an array of them.
+			if (Array.isArray(obj.material)) {
+				obj.material.forEach((material) => material.dispose());
+			} else if (obj.material) {
+				obj.material.dispose();
+			}
+		});
+
+		this.scene.clear(); // remove everything from the scene so enter() starts fresh
+		this.chunks.clear(); // meshes gone now, so drop records of them too
+		this.currentChunk = null;
+		this.target = null;
+		this.targetPoint = null;
+		this.hud.setSeed(null); // the seed belongs to this planet, so don't leave it up after leaving
+
+		this.renderer.domElement.removeEventListener('click', this.handleClick);
+		document.removeEventListener('mousemove', this.handleMouseMove);
+		window.removeEventListener('keydown', this.handleKeyDown);
+		window.removeEventListener('keyup', this.handleKeyUp);
+		window.removeEventListener('blur', this.handleBlur);
+		this.keys.clear();
+		if (document.pointerLockElement) document.exitPointerLock();
+	}
+
+	onResize(width, height) {
+		this.camera.aspect = width / height;
+		this.camera.updateProjectionMatrix();
+	}
+}
