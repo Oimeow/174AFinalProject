@@ -168,6 +168,7 @@ export function createCameraSphere(camera) {
 	return fadeSphere;
 }
 
+
 /**
  * Transition camera from space to the surface of the world
  * 
@@ -175,7 +176,7 @@ export function createCameraSphere(camera) {
  * which fades the camera sphere to white (by increasing opacity) before
  * navigating to the planet's page
  * 
- * Note that this is non-conditional, i.e. calling this function will always cause a page load, even if the camera and planet don't fulfill
+ * Note that this is non-conditional, i.e. repeatedly calling this function will always cause a page load, even if the camera and planet don't fulfill
  * expected conditions
  * 
  * @param {THREE.Camera} camera the camera
@@ -190,7 +191,7 @@ export function transitionToSurface(cameraSphere, dt, fadeTime = 2.0, targetPage
 
 	else {
 		document.addEventListener("navigate", () => {}); // this only exists to do nothing if we have already initiated navigation
-		navigation.navigate(targetPage);
+		navigation.navigate(targetPage);	// we can't do speculation rules for non-chromium browsers
 		
 	}
 
