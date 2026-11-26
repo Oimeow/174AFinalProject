@@ -1,10 +1,12 @@
 import * as THREE from 'three';
 import * as SPACE from './space.js';
 import { PointerLockControls } from 'three/examples/jsm/controls/PointerLockControls.js';
+import * as helper from '../helpers.js';
 
 const clock = new THREE.Clock();
 const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera( 75, window.innerWidth / window.innerHeight, 0.1, 10_000 );
+scene.add(camera); // need this to make transitionToSurface sane
 
 const renderer = new THREE.WebGLRenderer();
 renderer.setSize( window.innerWidth, window.innerHeight );
@@ -22,6 +24,9 @@ document.addEventListener('keyup', (e) => {
 document.addEventListener('click', () => { controls.lock(); } );
 
 let space;
+
+// variables for using transitionToSurface
+let cameraSphere = helper.createCameraSphere(camera);
 
 camera.position.z = 5;
 camera.position.y = 1;
@@ -65,6 +70,8 @@ function animate() {
 	if (controls.isLocked)  { moveCamera(dt); }
 
 	SPACE.updateSpace(space, dt);
+
+	helper.transitionToSurface(cameraSphere, dt);
 
 	renderer.render( scene, camera );
 

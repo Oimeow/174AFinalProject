@@ -145,3 +145,53 @@ export function isColliding(object1, object2) {
 	return false;
 
 }
+
+
+/**
+ * Creates a white, transparent sphere around the camera. 
+ * 
+ * This can be used for transition effects (transitionToSurface) or to help with collision detection (identifyCollidingPlanet)
+ * 
+ * @param {THREE.Camera} camera the camera
+ * @returns a THREE sphere mesh
+ */
+export function createCameraSphere(camera) {
+	let SphereGeometry = new THREE.SphereGeometry(2, 4, 4);
+	let SphereMaterial = new THREE.MeshBasicMaterial({
+		color: 0xFFFFFF, transparent: true,
+		opacity: 0.0,
+		side: THREE.DoubleSide
+	});
+	let fadeSphere = new THREE.Mesh(SphereGeometry, SphereMaterial);
+	camera.add(fadeSphere);
+
+	return fadeSphere;
+}
+
+/**
+ * Transition camera from space to the surface of the world
+ * 
+ * This effect is achieved by repeatedly calling this function, 
+ * which fades the camera sphere to white (by increasing opacity) before
+ * navigating to the planet's page
+ * 
+ * Note that this is non-conditional, i.e. calling this function will always cause a page load, even if the camera and planet don't fulfill
+ * expected conditions
+ * 
+ * @param {THREE.Camera} camera the camera
+ * @param {number} dt delta time in seconds
+ * @param {number} fadeTime the amount of time, in seconds, that the fade takes; default to 2.0 seconds
+ * @param {string} targetPage the page to change to; defaults to ./surface.html
+ */
+export function transitionToSurface(cameraSphere, dt, fadeTime = 2.0, targetPage = './surface.html') {
+	if (cameraSphere.material.opacity < 1.0) {
+		cameraSphere.material.opacity += dt / fadeTime;
+	}
+
+	else {
+		document.addEventListener("navigate", () => {}); // this only exists to do nothing if we have already initiated navigation
+		navigation.navigate(targetPage);
+		
+	}
+
+}
