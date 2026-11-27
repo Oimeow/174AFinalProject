@@ -168,6 +168,17 @@ export function createCameraSphere(camera) {
 	return fadeSphere;
 }
 
+/**
+ * Returns a list of planets that are colliding with the camera's sphere, as determined by isColliding
+ * 
+ * @param {*} camera 
+ */
+export function listCollidingPlanets(cameraSphere) {
+	let collidingList = [];
+
+
+	return collidingList;
+}
 
 /**
  * Transition camera from space to the surface of the world
@@ -184,15 +195,14 @@ export function createCameraSphere(camera) {
  * @param {number} fadeTime the amount of time, in seconds, that the fade takes; default to 2.0 seconds
  * @param {string} targetPage the page to change to; defaults to ./surface.html
  */
-export function transitionToSurface(cameraSphere, dt, fadeTime = 2.0, targetPage = './surface.html') {
+export async function transitionToSurface(cameraSphere, dt, fadeTime = 2.0, targetPage = './surface.html') {
 	if (cameraSphere.material.opacity < 1.0) {
 		cameraSphere.material.opacity += dt / fadeTime;
 	}
 
 	else {
-		document.addEventListener("navigate", () => {}); // this only exists to do nothing if we have already initiated navigation
 		navigation.navigate(targetPage);	// we can't do speculation rules for non-chromium browsers
-		
 	}
-
 }
+
+// TODO add a function to transition from surface to world
