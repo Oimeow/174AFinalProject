@@ -12,7 +12,7 @@ import { boundsOf, breakShards, pickShardSeeds, pickShellSeeds } from '../system
 import { SimplexNoise } from 'three/examples/jsm/math/SimplexNoise.js';
 import { createRandom, chunkSeed } from '../systems/random.js';
 import { createNpc, TALK_RADIUS } from '../models/npc.js';
-import { createCottage, createTower, disposeBuilding, getSolids, setBuildingHighlight, showCracks } from '../models/building.js';
+import { createCottage, createTower, disposeBuilding, getSolids, setBuildingHighlight, showCracks, showShards } from '../models/building.js';
 
 const Y_AXIS = new THREE.Vector3(0, 1, 0);
 const MAX_PITCH = Math.PI / 2 - 0.01; // slightly less than straight up/down so the view can't flip over
@@ -342,8 +342,8 @@ export class SurfaceWorld {
 	};
 
 	/**
-	 * Break a building into shards around the spot that got hit, can be done again and again. For now it only draws the crack lines;
-	 * the shards are saved on the record so a physics step can make them fall later.
+	 * Break a building into shards around the spot that got hit, can be done again and again. For now the shards stay in place
+	 * with crack lines between them; they're saved on the record so a physics step can make them fall later.
 	 * @param {object} building record from this.chunks
 	 * @param {THREE.Vector3} worldPoint where the crosshair ray hit it
 	 * @param {number} strength how hard the hit is, 0..1. Stronger -> breaks farther, into more shards
@@ -370,6 +370,7 @@ export class SurfaceWorld {
 
 		const seeds = pickShardSeeds(building.bounds.min, building.bounds.max, impact, shardCount, reach);
 		building.shards = breakShards(building.shards, impact, reach, seeds, pickShellSeeds(impact, reach));
+		showShards(building.model, building.shards);
 		showCracks(building.model, building.shards);
 	}
 

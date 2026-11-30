@@ -1,5 +1,6 @@
 // Breaking a building into shards (a "Voronoi fracture").
 // Pure math, no rendering: a piece of a shard is a list of faces, a face is a loop of corner points (THREE.Vector3).
+// Corners on a building's original surface also carry their texture coordinate as point.uv. Corners of cut faces don't have one.
 // Faces wind counterclockwise seen from outside, so they can become real meshes later (physics step).
 
 import * as THREE from 'three';
@@ -73,15 +74,21 @@ export function breakShards(shards, impact, reach, seeds, shell) {
 	const result = [];
 	const looseCount = shards.filter((shard) => shard.broken).length;
 	let splitsLeft = MAX_LOOSE - looseCount; // how many more shards splitting loose ones can add
-	for (const { broken, pieces } of shards) {
+	for (const shard of shards) {
+		const { broken, pieces } = shard;
 		const inReach = pieces.filter((piece) => boundsOf([piece]).distanceToPoint(impact) <= reach);
 
+		if (inReach.length === 0) {
+			result.push(shard); // the same object, so its mesh gets kept too
+			continue;
+		}
+
 		if (broken) {
-			// Already a loose shard: leave it if it's out of reach or tiny, otherwise split it between the few seeds closest to it.
+			// Already a loose shard: leave it if it's tiny, otherwise split it between the few seeds closest to it.
 			const bounds = boundsOf(pieces);
 			const size = bounds.getSize(new THREE.Vector3());
-			if (splitsLeft <= 0 || inReach.length === 0 || Math.max(size.x, size.y, size.z) < MIN_SPLIT_SIZE) {
-				result.push({ broken, pieces });
+			if (splitsLeft <= 0 || Math.max(size.x, size.y, size.z) < MIN_SPLIT_SIZE) {
+				result.push(shard);
 				continue;
 			}
 			const center = bounds.getCenter(new THREE.Vector3());
@@ -167,7 +174,9 @@ function clipConvex(faces, normal, offset) {
 			if (da <= 0) trimmed.push(a);
 			if ((da <= 0) !== (db <= 0)) {
 				// This edge crosses the plane: find where. da / (da - db) is how far along a->b the sign flips.
-				const crossing = a.clone().lerp(b, da / (da - db));
+				const t = da / (da - db);
+				const crossing = a.clone().lerp(b, t);
+				if (a.uv && b.uv) crossing.uv = a.uv.clone().lerp(b.uv, t); // same spot along the edge in the texture
 				trimmed.push(crossing);
 				cutPoints.push(crossing);
 			}
@@ -175,7 +184,8 @@ function clipConvex(faces, normal, offset) {
 		if (trimmed.length >= 3) kept.push(trimmed); // fewer than 3 corners = the face got cut off entirely
 	}
 
-	const cap = uniquePoints(cutPoints); // each crossing shows up twice (two faces share every edge)
+	// Each crossing shows up twice (two faces share every edge). clone() drops the uv: this face is the building's inside.
+	const cap = uniquePoints(cutPoints).map((p) => p.clone());
 	if (cap.length >= 3) kept.push(sortAround(cap, normal));
 	return kept;
 }

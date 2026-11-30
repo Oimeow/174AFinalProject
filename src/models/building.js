@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
+import { boundsOf } from '../systems/fracture.js';
 import { createRandom } from '../systems/random.js';
 
 const Y_AXIS = new THREE.Vector3(0, 1, 0);
@@ -165,7 +166,8 @@ export function createTower(width, depth, height, color, styleRng) {
  */
 export function setBuildingHighlight(building, on) {
 	building.traverse((obj) => {
-		if (obj.isMesh) obj.material.emissive.setHex(on ? 0x444444 : 0x000000); // grey glow brightens any color; black = none
+		if (!obj.isMesh) return;
+		for (const material of materialsOf(obj)) material.emissive.setHex(on ? 0x444444 : 0x000000); // grey glow brightens any color; black = none
 	});
 }
 
@@ -180,23 +182,121 @@ export function getSolids(building) {
 	for (const mesh of building.children) {
 		if (!mesh.isMesh) continue;
 		mesh.updateMatrix(); // the part's position/rotation/scale inside the building
-		const { position } = mesh.geometry.attributes;
-		const toFaces = (loops) => loops.map((loop) => loop.map((i) =>
-			new THREE.Vector3().fromBufferAttribute(position, i).applyMatrix4(mesh.matrix)));
+		const { position, uv } = mesh.geometry.attributes;
+		const toFaces = (loops, hasTexture) => loops.map((loop) => loop.map((i) => {
+			const point = new THREE.Vector3().fromBufferAttribute(position, i).applyMatrix4(mesh.matrix);
+			if (hasTexture) point.uv = new THREE.Vector2().fromBufferAttribute(uv, i); // so shards keep the same bit of texture
+			return point;
+		}));
 
 		// Gables list their own faces. Everything else is made of boxes: 4 corners per face, 6 faces per box.
-		if (mesh.geometry.userData.faces) {
-			solids.push({ mesh, faces: toFaces(mesh.geometry.userData.faces) });
+		const { faces, hiddenFaces } = mesh.geometry.userData;
+		if (faces) {
+			solids.push({ mesh, faces: [...toFaces(faces, true), ...toFaces(hiddenFaces, false)] });
 			continue;
 		}
 		for (let box = 0; box < position.count; box += 24) { // corner beams are 4 boxes in one geometry
 			const loops = [];
 			// BoxGeometry's corners go in a Z shape (top left, top right, bottom left, bottom right), 0-2-3-1 walks around it.
 			for (let i = box; i < box + 24; i += 4) loops.push([i, i + 2, i + 3, i + 1]);
-			solids.push({ mesh, faces: toFaces(loops) });
+			solids.push({ mesh, faces: toFaces(loops, true) });
 		}
 	}
 	return solids;
+}
+
+/**
+ * Swap a building's parts for one mesh per shard. Looks the same as before, but now every shard can move by itself.
+ * After another hit only the shards that changed get rebuilt.
+ * @param {THREE.Group} building from createCottage() or createTower()
+ * @param {{ pieces: object[], model?: THREE.Mesh }[]} shards from breakShards(), each one gets its mesh saved as shard.model
+ */
+export function showShards(building, shards) {
+	const keep = new Set(shards.map((shard) => shard.model));
+	for (const mesh of building.children.filter((child) => child.isMesh && !keep.has(child))) { // original parts, or shards that got split
+		building.remove(mesh);
+		if (mesh.geometry !== BOX) mesh.geometry.dispose(); // the materials stay, shards use them
+	}
+
+	for (const shard of shards) {
+		if (shard.model) continue; // didn't change
+		shard.model = createShardMesh(shard.pieces);
+		building.add(shard.model);
+	}
+}
+
+/**
+ * One mesh out of a shard's pieces, using the materials of the parts they broke off of.
+ * Its position is the middle of the shard (not the building's feet), so it can spin around its own middle.
+ */
+function createShardMesh(pieces) {
+	const center = boundsOf(pieces).getCenter(new THREE.Vector3());
+
+	// Sort the faces by material, so each material is drawn once per shard.
+	const facesByMaterial = new Map();
+	for (const piece of pieces) {
+		const { material } = piece.mesh;
+		if (!facesByMaterial.has(material)) facesByMaterial.set(material, []);
+		facesByMaterial.get(material).push(...piece.faces);
+	}
+
+	const geometry = new THREE.BufferGeometry();
+	const positions = [];
+	const normals = [];
+	const uvs = [];
+	const materials = [...facesByMaterial.keys()];
+	materials.forEach((material, index) => {
+		const start = positions.length / 3;
+		for (const face of facesByMaterial.get(material)) addFace(face, center, positions, normals, uvs);
+		geometry.addGroup(start, positions.length / 3 - start, index); // "draw these corners with materials[index]"
+	});
+	geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+	geometry.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
+	geometry.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+
+	const mesh = new THREE.Mesh(geometry, materials);
+	mesh.position.copy(center);
+	return mesh;
+}
+
+/** Add a flat face (a loop of corners) as triangles to the lists, with positions relative to center. */
+function addFace(face, center, positions, normals, uvs) {
+	// Which way it faces: sum of the triangles' cross products (one alone could be too thin to be exact).
+	const normal = new THREE.Vector3();
+	for (let i = 1; i + 1 < face.length; i++) {
+		const toA = new THREE.Vector3().subVectors(face[i], face[0]);
+		const toB = new THREE.Vector3().subVectors(face[i + 1], face[0]);
+		normal.add(toA.cross(toB));
+	}
+	if (normal.lengthSq() < 1e-16) return; // a sliver with no area
+	normal.normalize();
+
+	const hasTexture = face.every((point) => point.uv); // false on cut faces
+	// Triangle fan: corner 0 with every edge after it. Works because faces are convex.
+	for (let i = 1; i + 1 < face.length; i++) {
+		for (const point of [face[0], face[i], face[i + 1]]) {
+			positions.push(point.x - center.x, point.y - center.y, point.z - center.z);
+			normals.push(normal.x, normal.y, normal.z);
+			const uv = hasTexture ? point.uv : flatUv(point, normal);
+			uvs.push(uv.x, uv.y);
+		}
+	}
+}
+
+/** Texture coordinate for a spot on a cut face: look at it straight along whichever axis it faces most. */
+function flatUv(point, normal) {
+	const x = Math.abs(normal.x);
+	const y = Math.abs(normal.y);
+	const z = Math.abs(normal.z);
+	const uv = new THREE.Vector2(point.x, point.y); // faces z
+	if (x >= y && x >= z) uv.set(point.z, point.y);
+	else if (y >= z) uv.set(point.x, point.z);
+	return uv.divideScalar(TEXTURE_TILE);
+}
+
+/** A mesh's materials as a list. Shards have a list already, normal parts have just one. */
+function materialsOf(mesh) {
+	return [mesh.material].flat();
 }
 
 /**
@@ -231,10 +331,11 @@ export function showCracks(building, shards) {
 	// polygonOffset nudges the building's faces a hair away from the camera in the depth test, so lines on the
 	// surface win. Lines inside the building stay hidden behind the walls.
 	building.traverse((obj) => {
-		if (obj.isMesh) {
-			obj.material.polygonOffset = true;
-			obj.material.polygonOffsetFactor = 1;
-			obj.material.polygonOffsetUnits = 1;
+		if (!obj.isMesh) return;
+		for (const material of materialsOf(obj)) {
+			material.polygonOffset = true;
+			material.polygonOffsetFactor = 1;
+			material.polygonOffsetUnits = 1;
 		}
 	});
 }
@@ -247,7 +348,7 @@ export function showCracks(building, shards) {
 export function disposeBuilding(building) {
 	building.traverse((obj) => {
 		if (obj.geometry && obj.geometry !== BOX) obj.geometry.dispose(); // BOX is shared, anything else belongs to this building
-		if (obj.material) obj.material.dispose(); // parts share materials; disposing one twice is harmless
+		if (obj.material) materialsOf(obj).forEach((material) => material.dispose()); // parts share materials; disposing one twice is harmless
 	});
 }
 
@@ -297,11 +398,11 @@ function createGables(span, length, bottom, top) {
 	geometry.computeVertexNormals(); // needed for lighting
 
 	// Only the two triangles are drawn, but for shattering it counts as a solid block (the attic). Numbers = corners above.
-	geometry.userData.faces = [
-		[0, 1, 2], [3, 4, 5], // the triangles
-		[0, 4, 3, 1],         // bottom
-		[1, 3, 5, 2],         // right slope
-		[0, 2, 5, 4],         // left slope
+	geometry.userData.faces = [[0, 1, 2], [3, 4, 5]];
+	geometry.userData.hiddenFaces = [
+		[0, 4, 3, 1], // bottom
+		[1, 3, 5, 2], // right slope
+		[0, 2, 5, 4], // left slope
 	];
 	return geometry;
 }
