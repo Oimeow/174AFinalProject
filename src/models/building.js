@@ -1,52 +1,110 @@
 import * as THREE from 'three';
 import { createRandom } from '../systems/random.js';
 
-// Every part except the walls is this one 1x1x1 box, scaled to size. Shared so it's only sent to the GPU once.
+// Plain parts are all this one 1x1x1 box, scaled to size. Shared so it's only sent to the GPU once.
 const BOX = new THREE.BoxGeometry(1, 1, 1);
 
 // === TRIED ROUNDED EDGES, DID NOT LOOK GOOD, KEEP AS SHARP EDGES ===
 
+// ---- towers ----
 const CAP_THICKNESS = 0.25;   // the roof slab
 const CAP_OVERHANG = 0.15;    // how far the slab sticks out past the walls, on each side
-const ROOF_DARKEN = 0.7;      // roof color = wall color * this
-const ROOF_UNIT_CHANCE = 0.6; // fraction of buildings with a box on the roof (AC unit / stairwell)
+const CAP_DARKEN = 0.7;       // slab color = wall color * this
+const ROOF_UNIT_CHANCE = 0.6; // fraction of towers with a box on the roof (AC unit / stairwell)
 
-// Phong settings that make a surface read as rough wood: a faint, wide highlight.
-const WOOD = {
-	specular: 0x111111, // highlight color/strength, nearly matte
-	shininess: 5,       // highlight tightness: lower = wider, softer spot (default 30)
-};
+// ---- cottages ----
+const ROOF_COLOR = 0x6f7681;  // slate, so it stands out against the wood
+const ROOF_PITCH = 0.8;       // steepness: how much the roof rises per unit toward the ridge
+const ROOF_THICKNESS = 0.2;
+const ROOF_OVERHANG = 0.35;   // how far the roof sticks out past the walls
+const RIDGE_SIZE = 0.35;      // the beam along the top, covers the gap where the two slopes meet
 
-const PLANK_TILE = 2; // one copy of the plank texture covers 2x2 units of wall (one person tall)
-const PLANK_WIDTHS = [46, 38, 52, 34, 48, 38]; // board widths in pixels, uneven on purpose. Must add up to the texture size (256)
-const PLANK_TEXTURE = createPlankTexture(); // shared by every building
+// Phong settings. specular = highlight color/strength, shininess = highlight tightness (Three.js default 30).
+const WOOD = { specular: 0x111111, shininess: 5 };   // faint, wide highlight -> rough
+const METAL = { specular: 0x999999, shininess: 80 }; // bright, tight highlight -> polished
+
+const TEXTURE_TILE = 2; // one copy of a texture covers 2x2 units (one person tall)
+const PLANK_WIDTHS = [46, 38, 52, 34, 48, 38]; // in pixels, uneven on purpose. Must add up to the texture size (256)
+// Shared by every building. Both are grey and get multiplied by the material's color, so one texture works for any color.
+const PLANK_TEXTURE = createTexture(paintPlanks);
+const SHINGLE_TEXTURE = createTexture(paintShingles);
 
 /**
- * A building: plank walls, a darker roof slab that overhangs a little, and sometimes a box on the roof.
+ * A wooden cottage: plank walls and a pitched roof.
  * Feet at y = 0, centered on x = z = 0 (same as the NPC), so move the group to place it.
+ * Every part has to be a direct child of the group, the crosshair code looks at hit.object.parent.
+ * @param {number} width walls along x
+ * @param {number} depth walls along z
+ * @param {number} height walls only, the roof sits on top of this
+ * @param {THREE.Color} color wood color
+ * @returns {THREE.Group} the whole cottage
+ */
+export function createCottage(width, depth, height, color) {
+	const cottage = new THREE.Group();
+	const wallMaterial = new THREE.MeshPhongMaterial({ ...WOOD, color, map: PLANK_TEXTURE });
+	const roofMaterial = new THREE.MeshPhongMaterial({ ...WOOD, color: ROOF_COLOR, map: SHINGLE_TEXTURE });
+
+	const walls = new THREE.Mesh(createTiledBox(width, height, depth), wallMaterial);
+	walls.position.y = height / 2; // box is centered on its middle, so lift it by half its height
+	cottage.add(walls);
+
+	// The ridge runs along the longer side. Everything below is built with the ridge along z, then turned if it should be x.
+	const ridgeAlongX = width > depth;
+	const span = ridgeAlongX ? depth : width;   // across the roof, eave to eave
+	const length = ridgeAlongX ? width : depth; // along the ridge
+	const turn = ridgeAlongX ? Math.PI / 2 : 0;
+	const ridgeHeight = height + (span / 2) * ROOF_PITCH;
+
+	// The triangles of wall under the roof, at both ends.
+	const gables = new THREE.Mesh(createGables(span, length, height, ridgeHeight), wallMaterial);
+	gables.geometry.rotateY(turn);
+	cottage.add(gables);
+
+	// Two tilted slabs, leaning on each other at the ridge.
+	const angle = Math.atan(ROOF_PITCH);
+	const slope = span / 2 / Math.cos(angle) + ROOF_OVERHANG; // ridge to wall along the slope, plus the bit sticking out
+	for (const flip of [0, Math.PI]) { // second slab = the first one spun half way around
+		const geometry = createTiledBox(slope, ROOF_THICKNESS, length + 2 * ROOF_OVERHANG);
+		geometry.translate(slope / 2, ROOF_THICKNESS / 2, 0); // put its lower top-end edge at the origin...
+		geometry.rotateZ(-angle);                             // ...so it tilts around that edge...
+		geometry.translate(0, ridgeHeight, 0);                // ...and that edge ends up on the ridge
+		geometry.rotateY(flip + turn);
+		cottage.add(new THREE.Mesh(geometry, roofMaterial));
+	}
+
+	const ridge = part(roofMaterial, RIDGE_SIZE, RIDGE_SIZE, length + 2 * ROOF_OVERHANG + 0.1); // 0.1 longer, so the ends don't flicker with the slabs'
+	ridge.position.y = ridgeHeight + RIDGE_SIZE / 4;
+	ridge.rotation.y = turn;
+	cottage.add(ridge);
+
+	return cottage;
+}
+
+/**
+ * A metal tower: walls, a darker roof slab that overhangs a little, and sometimes a box on the roof.
+ * Same layout rules as createCottage().
  * @param {number} width walls along x
  * @param {number} depth walls along z
  * @param {number} height walls only, the roof stuff sits on top of this
- * @param {THREE.Color} color wood color
- * @param {() => number} styleRng generator for the details, so a building looks the same on every load
- * @returns {THREE.Group} the whole building
+ * @param {THREE.Color} color metal color
+ * @param {() => number} styleRng generator for the details, so a tower looks the same on every load
+ * @returns {THREE.Group} the whole tower
  */
-export function createBuilding(width, depth, height, color, styleRng) {
-	const building = new THREE.Group();
+export function createTower(width, depth, height, color, styleRng) {
+	const tower = new THREE.Group();
 
-	// Two materials per building, shared by its parts: one for the walls, one darker for everything on the roof.
-	// The texture is grey, and gets multiplied by the color, so one texture works for every kind of wood.
-	const wallMaterial = new THREE.MeshPhongMaterial({ ...WOOD, color, map: PLANK_TEXTURE });
-	const roofMaterial = new THREE.MeshPhongMaterial({ ...WOOD, color: color.clone().multiplyScalar(ROOF_DARKEN) });
+	// Two materials per tower, shared by its parts: one for the walls, one darker for everything on the roof.
+	const wallMaterial = new THREE.MeshPhongMaterial({ ...METAL, color });
+	const roofMaterial = new THREE.MeshPhongMaterial({ ...METAL, color: color.clone().multiplyScalar(CAP_DARKEN) });
 
-	const walls = new THREE.Mesh(createWallGeometry(width, height, depth), wallMaterial);
-	walls.position.y = height / 2; // box is centered on its middle, so lift it by half its height
-	building.add(walls);
+	const walls = part(wallMaterial, width, height, depth);
+	walls.position.y = height / 2;
+	tower.add(walls);
 
 	// Slightly bigger than the walls in x/z so it sticks out like a ledge.
 	const cap = part(roofMaterial, width + 2 * CAP_OVERHANG, CAP_THICKNESS, depth + 2 * CAP_OVERHANG);
 	cap.position.y = height + CAP_THICKNESS / 2; // sitting on top of the walls
-	building.add(cap);
+	tower.add(cap);
 
 	if (styleRng() < ROOF_UNIT_CHANCE) {
 		const unitWidth = width * (0.25 + styleRng() * 0.25); // 25-50% of the roof, so it never hangs off
@@ -60,16 +118,16 @@ export function createBuilding(width, depth, height, color, styleRng) {
 			height + CAP_THICKNESS + unitHeight / 2, // on top of the slab
 			(styleRng() - 0.5) * (depth - unitDepth)
 		);
-		building.add(unit);
+		tower.add(unit);
 	}
 
-	return building;
+	return tower;
 }
 
 /**
  * Make a building glow a little (or stop glowing), e.g. when the player is aiming at it.
  * Uses the material's emissive color: light the surface gives off by itself, added on top of normal lighting.
- * @param {THREE.Group} building from createBuilding()
+ * @param {THREE.Group} building from createCottage() or createTower()
  * @param {boolean} on true to highlight, false to go back to normal
  */
 export function setBuildingHighlight(building, on) {
@@ -80,7 +138,7 @@ export function setBuildingHighlight(building, on) {
 
 /**
  * Draw the shard edges on a building as dark crack lines.
- * @param {THREE.Group} building from createBuilding()
+ * @param {THREE.Group} building from createCottage() or createTower()
  * @param {THREE.Vector3[][][]} shards from voronoiBox(), in the building's own space
  */
 export function showCracks(building, shards) {
@@ -110,23 +168,23 @@ export function showCracks(building, shards) {
 }
 
 /**
- * Free a building's GPU memory: materials, the walls' geometry, and the crack lines' geometry if it has any.
- * The box geometry and plank texture are shared by every building, so they stay (material.dispose() leaves textures alone).
- * @param {THREE.Group} building from createBuilding()
+ * Free a building's GPU memory: materials, plus any geometry that's its own (cottage walls, roof, crack lines).
+ * The box geometry and textures are shared by every building, so they stay (material.dispose() leaves textures alone).
+ * @param {THREE.Group} building from createCottage() or createTower()
  */
 export function disposeBuilding(building) {
 	building.traverse((obj) => {
-		if (obj.geometry && obj.geometry !== BOX) obj.geometry.dispose(); // walls and cracks have their own geometry
+		if (obj.geometry && obj.geometry !== BOX) obj.geometry.dispose(); // BOX is shared, anything else belongs to this building
 		if (obj.material) obj.material.dispose(); // parts share materials; disposing one twice is harmless
 	});
 }
 
 /**
- * A box whose planks are the same size no matter how big the box is.
+ * A box whose texture is the same size no matter how big the box is.
  * A box normally stretches one copy of the texture over each face (UVs go 0 to 1), so a wide wall would get fat boards.
- * Instead, UVs go up to size / PLANK_TILE, and the texture repeats past 1.
+ * Instead, UVs go up to size / TEXTURE_TILE, and the texture repeats past 1.
  */
-function createWallGeometry(width, height, depth) {
+function createTiledBox(width, height, depth) {
 	const geometry = new THREE.BoxGeometry(width, height, depth);
 	const uv = geometry.attributes.uv;
 
@@ -138,32 +196,64 @@ function createWallGeometry(width, height, depth) {
 	];
 	for (let i = 0; i < uv.count; i++) {
 		const [uSize, vSize] = faceSizes[Math.floor(i / 4)]; // 4 corners per face
-		uv.setXY(i, uv.getX(i) * uSize / PLANK_TILE, uv.getY(i) * vSize / PLANK_TILE);
+		uv.setXY(i, uv.getX(i) * uSize / TEXTURE_TILE, uv.getY(i) * vSize / TEXTURE_TILE);
 	}
 	return geometry;
 }
 
 /**
- * Paint upright wooden boards onto a canvas, in grey, and use that as a texture (so there's no image file to load).
- * The streaks run the full height and stay inside their board, so the texture repeats without a visible seam.
+ * The two triangles that close off the ends of a pitched roof, ridge along z.
+ * UVs pick up where the wall's leave off, so the boards run straight up into the triangle.
+ * @param {number} span wall length under the triangle
+ * @param {number} length distance between the two triangles
+ * @param {number} bottom y of the triangles' base (top of the walls)
+ * @param {number} top y of their tips (the ridge)
+ */
+function createGables(span, length, bottom, top) {
+	const half = span / 2;
+	const z = length / 2;
+	const positions = [
+		-half, bottom, z,   half, bottom, z,   0, top, z,    // +z end
+		half, bottom, -z,   -half, bottom, -z,   0, top, -z, // -z end, other way around so it faces out
+	];
+	// Each triangle seen from outside: left corner, right corner, tip.
+	const triangle = [0, bottom, span, bottom, half, top].map((n) => n / TEXTURE_TILE);
+
+	const geometry = new THREE.BufferGeometry();
+	geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+	geometry.setAttribute('uv', new THREE.Float32BufferAttribute([...triangle, ...triangle], 2));
+	geometry.computeVertexNormals(); // needed for lighting
+	return geometry;
+}
+
+/**
+ * Make a repeating texture by painting on a canvas (so there's no image file to load).
+ * @param {(ctx: CanvasRenderingContext2D, size: number, rng: () => number) => void} paint draws it
  * @returns {THREE.CanvasTexture}
  */
-function createPlankTexture() {
+function createTexture(paint) {
 	const size = 256;
 	const canvas = document.createElement('canvas');
 	canvas.width = canvas.height = size;
-	const ctx = canvas.getContext('2d');
-	const rng = createRandom(174); // fixed seed, so the boards look the same every time
+	paint(canvas.getContext('2d'), size, createRandom(174)); // fixed seed, so it looks the same every time
 
+	const texture = new THREE.CanvasTexture(canvas);
+	texture.wrapS = texture.wrapT = THREE.RepeatWrapping; // repeat past 1 instead of smearing the edge pixels
+	texture.colorSpace = THREE.SRGBColorSpace; // canvas colors are sRGB; without this they come out washed out
+	texture.anisotropy = 4; // keeps it sharper on surfaces seen at a steep angle
+	return texture;
+}
+
+/** Upright boards. The streaks run the full height and stay inside their board, so it repeats without a visible seam. */
+function paintPlanks(ctx, size, rng) {
 	let x = 0;
 	for (const boardWidth of PLANK_WIDTHS) {
-		const shade = Math.floor(190 + rng() * 60); // each board slightly lighter or darker than its neighbors
-		ctx.fillStyle = `rgb(${shade}, ${shade}, ${shade})`;
+		ctx.fillStyle = grey(220 + rng() * 35); // each board slightly lighter or darker than its neighbors
 		ctx.fillRect(x, 0, boardWidth, size);
 
 		// Wood grain: faint dark streaks along the board.
 		for (let i = 0; i < 7; i++) {
-			ctx.fillStyle = `rgba(0, 0, 0, ${0.04 + rng() * 0.1})`;
+			ctx.fillStyle = `rgba(0, 0, 0, ${0.04 + rng() * 0.08})`;
 			ctx.fillRect(x + rng() * (boardWidth - 3), 0, 1 + rng() * 2, size);
 		}
 
@@ -173,12 +263,38 @@ function createPlankTexture() {
 
 		x += boardWidth;
 	}
+}
 
-	const texture = new THREE.CanvasTexture(canvas);
-	texture.wrapS = texture.wrapT = THREE.RepeatWrapping; // repeat past 1 instead of smearing the edge pixels
-	texture.colorSpace = THREE.SRGBColorSpace; // canvas colors are sRGB; without this they come out washed out
-	texture.anisotropy = 4; // keeps the boards sharper on walls seen at a steep angle
-	return texture;
+/** Roof shingles. On the roof slabs, right on the canvas = downhill, so each row of shingles is a column here. */
+function paintShingles(ctx, size, rng) {
+	const rows = 4;
+	const rowSize = size / rows;
+	for (let row = 0; row < rows; row++) {
+		const x = row * rowSize;
+		let y = rng() * size; // start each row somewhere else so the gaps don't line up
+
+		for (const shingleSize of PLANK_WIDTHS) { // same uneven sizes work here
+			const color = grey(195 + rng() * 60);
+			// Drawn twice, one texture height apart, so a shingle going off the bottom comes back in at the top.
+			for (const top of [y, y - size]) {
+				ctx.fillStyle = color;
+				ctx.fillRect(x, top, rowSize, shingleSize);
+				ctx.fillStyle = 'rgba(0, 0, 0, 0.45)';
+				ctx.fillRect(x, top, rowSize, 2); // gap to the next shingle
+			}
+			y = (y + shingleSize) % size;
+		}
+
+		// Shadow where this row overlaps the one below it.
+		ctx.fillStyle = 'rgba(0, 0, 0, 0.5)';
+		ctx.fillRect(x + rowSize - 6, 0, 6, size);
+	}
+}
+
+/** CSS color for a grey, 0 = black, 255 = white. */
+function grey(value) {
+	const v = Math.floor(value);
+	return `rgb(${v}, ${v}, ${v})`;
 }
 
 /** One box of the building, scaled to sx * sy * sz. */

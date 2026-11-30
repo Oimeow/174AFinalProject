@@ -5,14 +5,14 @@ import {
 	EYE_HEIGHT, WALK_SPEED, MOUSE_SENSITIVITY,
 	CHUNK_SIZE, VIEW_DISTANCE, CHUNK_MARGIN,
 	CITY_NOISE_SCALE, CITY_EMPTY_BELOW, CITY_FULL_ABOVE,
-	MAX_BUILDINGS_PER_CHUNK, BUILDING_MIN_WIDTH, BUILDING_MAX_WIDTH, BUILDING_MIN_HEIGHT, BUILDING_MAX_HEIGHT,
+	MAX_BUILDINGS_PER_CHUNK, BUILDING_GAP, TOWER_CHANCE, COTTAGE, TOWER,
 	TARGET_RANGE, SHARD_COUNT,
 } from '../constants.js';
 import { pickShardSeeds, voronoiBox } from '../systems/fracture.js';
 import { SimplexNoise } from 'three/examples/jsm/math/SimplexNoise.js';
 import { createRandom, chunkSeed } from '../systems/random.js';
 import { createNpc, TALK_RADIUS } from '../models/npc.js';
-import { createBuilding, disposeBuilding, setBuildingHighlight, showCracks } from '../models/building.js';
+import { createCottage, createTower, disposeBuilding, setBuildingHighlight, showCracks } from '../models/building.js';
 
 const Y_AXIS = new THREE.Vector3(0, 1, 0);
 const MAX_PITCH = Math.PI / 2 - 0.01; // slightly less than straight up/down so the view can't flip over
@@ -30,14 +30,16 @@ const SCREEN_CENTER = new THREE.Vector2(0, 0); // the crosshair, in Three.js scr
 const DEFAULT_PARAMS = {
 	groundColor: 0x4e7a0b, // brown-greenish
 	skyColor: 0x87ceeb, //sky blue
-	// Wood colors; each building picks one. A planet can pass its own list (e.g. all reds for a desert world).
-	buildingColors: [
-		0xd3b27c, // pine
-		0xb98a52, // honey
-		0xa5623c, // cedar
-		0x7a5230, // walnut
-		0x5c4330, // dark stain
-		0x9a9284, // weathered grey
+	// Each building picks one color from its kind's list. A planet can pass its own lists (e.g. all reds for a desert world).
+	cottageColors: [
+		0xe0bd85, // pine
+		0xd19c5f, // honey
+		0xbd7f4f, // cedar
+	],
+	towerColors: [
+		0x8f9ba6, // steel
+		0x72879c, // blue steel
+		0xb3b8bc, // aluminum
 	],
 	seed: 1, // same seed -> same building layout
 	name: 'PLANET', // shown in the HUD
@@ -90,10 +92,10 @@ export class SurfaceWorld {
 		this.scene.fog = new THREE.Fog(planet.skyColor, 20, VIEW_DISTANCE * CHUNK_SIZE);
 
 		// Soft fill light: sky color from above, ground color bounced from below.
-		const hemiLight = new THREE.HemisphereLight(planet.skyColor, planet.groundColor, 0.6);
+		const hemiLight = new THREE.HemisphereLight(planet.skyColor, planet.groundColor, 2);
 
 		// "Sun": one direction for the whole world, gives objects a lit side and a dark side.
-		const sun = new THREE.DirectionalLight(0xffffff, 1.5); 
+		const sun = new THREE.DirectionalLight(0xffffff, 2); 
 
 		sun.position.set(30, 50, 20); // TODO: replace with relative position to star globally
 
@@ -186,7 +188,7 @@ export class SurfaceWorld {
 
 	/**
 	 * Build one chunk's buildings. Its random generator is seeded from the planet seed + the chunk's coords,
-	 * so a chunk always comes out the same, no matter what order chunks load in. Buildings may overlap for now.
+	 * so a chunk always comes out the same, no matter what order chunks load in.
 	 * @param {number} cx chunk column
 	 * @param {number} cz chunk row
 	 */
@@ -197,7 +199,6 @@ export class SurfaceWorld {
 		// the numbers the *next* building gets, so tweaking how buildings look would move the whole city around.
 		const styleRng = createRandom(seed + 1);
 		const between = (min, max) => min + layoutRng() * (max - min); // random number in [min, max)
-		const palette = this.planet.buildingColors;
 
 		// This chunk's square of ground, shrunk by the margin on every side so no building pokes into a neighbor.
 		const minX = cx * CHUNK_SIZE + CHUNK_MARGIN;
@@ -212,26 +213,43 @@ export class SurfaceWorld {
 
 		// Cap the attempts so a crowded chunk can't loop forever if spots keep getting rejected.
 		for (let attempt = 0; attempt < buildingCount * 10 && chunk.buildings.length < buildingCount; attempt++) {
-			const width = between(BUILDING_MIN_WIDTH, BUILDING_MAX_WIDTH);   // along x
-			const depth = between(BUILDING_MIN_WIDTH, BUILDING_MAX_WIDTH);   // along z
+			// Mostly cottages. Squaring the density keeps towers downtown: half density is only a quarter of the chance.
+			const isTower = layoutRng() < TOWER_CHANCE * centerDensity ** 2;
+			const size = isTower ? TOWER : COTTAGE;
+
+			const width = between(size.minWidth, size.maxWidth);   // along x
+			const depth = between(size.minWidth, size.maxWidth);   // along z
 
 			// Center point, chosen so the whole footprint stays inside the usable square.
 			const x = between(minX + width / 2, minX + span - width / 2);
 			const z = between(minZ + depth / 2, minZ + span - depth / 2);
 
-			// Taller toward the middle of a city: the tallest allowed height grows with the density right here
-			// (sampled per building, not per chunk, so heights don't jump at chunk edges).
-			const tallest = THREE.MathUtils.lerp(BUILDING_MIN_HEIGHT * 2, BUILDING_MAX_HEIGHT, this.cityDensity(x, z));
-			const height = between(BUILDING_MIN_HEIGHT, tallest);
+			// Towers get taller toward the middle of a city: the tallest allowed height grows with the density right here
+			// (sampled per building, not per chunk, so heights don't jump at chunk edges). Cottages are the same everywhere.
+			const tallest = isTower
+				? THREE.MathUtils.lerp(size.minHeight, size.maxHeight, this.cityDensity(x, z))
+				: size.maxHeight;
+			const height = between(size.minHeight, tallest);
 
 			// Distance from spawn (the origin) to the nearest point of this footprint.
 			const nearestX = THREE.MathUtils.clamp(0, x - width / 2, x + width / 2);
 			const nearestZ = THREE.MathUtils.clamp(0, z - depth / 2, z + depth / 2);
 			if (Math.hypot(nearestX, nearestZ) < SPAWN_CLEAR_RADIUS) continue; // too close, try another spot
 
-			// Pick one palette color. random * length gives 0..5.99, floor makes it a whole index 0..5, each equally likely.
+			// Too close to a building already in this chunk? Two boxes are apart if they're apart along x OR along z,
+			// so they clash only when both are too close. (Other chunks can't clash, CHUNK_MARGIN keeps them apart.)
+			const clashes = chunk.buildings.some((other) =>
+				Math.abs(x - other.x) < (width + other.width) / 2 + BUILDING_GAP &&
+				Math.abs(z - other.z) < (depth + other.depth) / 2 + BUILDING_GAP
+			);
+			if (clashes) continue;
+
+			// Pick one palette color. random * length gives 0..2.99, floor makes it a whole index 0..2, each equally likely.
+			const palette = isTower ? this.planet.towerColors : this.planet.cottageColors;
 			const color = new THREE.Color(palette[Math.floor(styleRng() * palette.length)]);
-			const model = createBuilding(width, depth, height, color, styleRng);
+			const model = isTower
+				? createTower(width, depth, height, color, styleRng)
+				: createCottage(width, depth, height, color);
 			model.position.set(x, 0, z); // the model's feet are already at y = 0
 			this.scene.add(model);
 			const building = { model, x, z, width, depth, height };
