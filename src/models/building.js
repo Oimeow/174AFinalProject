@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import { createRandom } from '../systems/random.js';
 
 // Plain parts are all this one 1x1x1 box, scaled to size. Shared so it's only sent to the GPU once.
@@ -18,6 +19,12 @@ const ROOF_PITCH = 0.8;       // steepness: how much the roof rises per unit tow
 const ROOF_THICKNESS = 0.2;
 const ROOF_OVERHANG = 0.35;   // how far the roof sticks out past the walls
 const RIDGE_SIZE = 0.35;      // the beam along the top, covers the gap where the two slopes meet
+const STONE_COLOR = 0x9a958c;
+const STONE_HEIGHT = 1;       // two rows of stones
+const STONE_OUTSET = 0.15;    // how far the base sticks out past the walls, on each side
+const BEAM_COLOR = 0x5a3d28;  // dark wood
+const BEAM_SIZE = 0.3;        // corner beams are this thick
+const BEAM_OUTSET = 0.08;     // how far they stick out. Less than STONE_OUTSET, so they stand on the base
 
 // Phong settings. specular = highlight color/strength, shininess = highlight tightness (Three.js default 30).
 const WOOD = { specular: 0x111111, shininess: 5 };   // faint, wide highlight -> rough
@@ -25,12 +32,14 @@ const METAL = { specular: 0x999999, shininess: 80 }; // bright, tight highlight 
 
 const TEXTURE_TILE = 2; // one copy of a texture covers 2x2 units (one person tall)
 const PLANK_WIDTHS = [46, 38, 52, 34, 48, 38]; // in pixels, uneven on purpose. Must add up to the texture size (256)
-// Shared by every building. Both are grey and get multiplied by the material's color, so one texture works for any color.
+const STONE_WIDTHS = [84, 62, 110]; // same idea
+// Shared by every building. All grey, and get multiplied by the material's color, so one texture works for any color.
 const PLANK_TEXTURE = createTexture(paintPlanks);
 const SHINGLE_TEXTURE = createTexture(paintShingles);
+const STONE_TEXTURE = createTexture(paintStones);
 
 /**
- * A wooden cottage: plank walls and a pitched roof.
+ * A wooden cottage: plank walls on a stone base, beams at the corners and a pitched roof.
  * Feet at y = 0, centered on x = z = 0 (same as the NPC), so move the group to place it.
  * Every part has to be a direct child of the group, the crosshair code looks at hit.object.parent.
  * @param {number} width walls along x
@@ -47,6 +56,19 @@ export function createCottage(width, depth, height, color) {
 	const walls = new THREE.Mesh(createTiledBox(width, height, depth), wallMaterial);
 	walls.position.y = height / 2; // box is centered on its middle, so lift it by half its height
 	cottage.add(walls);
+
+	// The bottom of the walls is still there, hidden inside this slightly bigger box.
+	const base = new THREE.Mesh(
+		createTiledBox(width + 2 * STONE_OUTSET, STONE_HEIGHT, depth + 2 * STONE_OUTSET),
+		new THREE.MeshPhongMaterial({ ...WOOD, color: STONE_COLOR, map: STONE_TEXTURE }) // rough like wood, so the same settings work
+	);
+	base.position.y = STONE_HEIGHT / 2;
+	cottage.add(base);
+
+	cottage.add(new THREE.Mesh(
+		createCornerBeams(width, depth, height),
+		new THREE.MeshPhongMaterial({ ...WOOD, color: BEAM_COLOR })
+	));
 
 	// The ridge runs along the longer side. Everything below is built with the ridge along z, then turned if it should be x.
 	const ridgeAlongX = width > depth;
@@ -227,6 +249,27 @@ function createGables(span, length, bottom, top) {
 }
 
 /**
+ * Four posts, from the top of the stone base to the top of the walls.
+ * Merged into one geometry, so they're drawn in one go instead of four.
+ */
+function createCornerBeams(width, depth, height) {
+	const beamHeight = height - STONE_HEIGHT;
+	// From the middle of the house to the middle of a beam: the wall, plus the bit sticking out, minus half the beam.
+	const x = width / 2 + BEAM_OUTSET - BEAM_SIZE / 2;
+	const z = depth / 2 + BEAM_OUTSET - BEAM_SIZE / 2;
+
+	const beams = [];
+	for (const sideX of [-1, 1]) {
+		for (const sideZ of [-1, 1]) {
+			const beam = new THREE.BoxGeometry(BEAM_SIZE, beamHeight, BEAM_SIZE);
+			beam.translate(sideX * x, STONE_HEIGHT + beamHeight / 2, sideZ * z);
+			beams.push(beam);
+		}
+	}
+	return mergeGeometries(beams);
+}
+
+/**
  * Make a repeating texture by painting on a canvas (so there's no image file to load).
  * @param {(ctx: CanvasRenderingContext2D, size: number, rng: () => number) => void} paint draws it
  * @returns {THREE.CanvasTexture}
@@ -288,6 +331,28 @@ function paintShingles(ctx, size, rng) {
 		// Shadow where this row overlaps the one below it.
 		ctx.fillStyle = 'rgba(0, 0, 0, 0.5)';
 		ctx.fillRect(x + rowSize - 6, 0, 6, size);
+	}
+}
+
+/** Rows of uneven stones. Rows are 0.5 units tall, so STONE_HEIGHT should be a multiple of that. */
+function paintStones(ctx, size, rng) {
+	const rows = 4;
+	const rowSize = size / rows;
+	const mortar = 4; // gap between stones, in pixels
+	ctx.fillStyle = grey(110);
+	ctx.fillRect(0, 0, size, size); // mortar everywhere, then stones on top
+
+	for (let row = 0; row < rows; row++) {
+		let x = rng() * size; // start each row somewhere else so the gaps don't line up
+
+		for (const stoneWidth of STONE_WIDTHS) {
+			ctx.fillStyle = grey(185 + rng() * 70);
+			// Drawn twice, one texture width apart, so a stone going off the right comes back in on the left.
+			for (const left of [x, x - size]) {
+				ctx.fillRect(left, row * rowSize, stoneWidth - mortar, rowSize - mortar);
+			}
+			x = (x + stoneWidth) % size;
+		}
 	}
 }
 
