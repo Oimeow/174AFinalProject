@@ -30,14 +30,14 @@ const SCREEN_CENTER = new THREE.Vector2(0, 0); // the crosshair, in Three.js scr
 const DEFAULT_PARAMS = {
 	groundColor: 0x4e7a0b, // brown-greenish
 	skyColor: 0x87ceeb, //sky blue
-	// Bright toy-plastic colors; each building picks one. A planet can pass its own list (e.g. all reds for a desert world).
+	// Wood colors; each building picks one. A planet can pass its own list (e.g. all reds for a desert world).
 	buildingColors: [
-		0xe03c31, // red
-		0x2f6fd6, // blue
-		0xf2c230, // yellow
-		0x3fa34d, // green
-		0xf08a24, // orange
-		0xf2f2f2, // white
+		0xd3b27c, // pine
+		0xb98a52, // honey
+		0xa5623c, // cedar
+		0x7a5230, // walnut
+		0x5c4330, // dark stain
+		0x9a9284, // weathered grey
 	],
 	seed: 1, // same seed -> same building layout
 	name: 'PLANET', // shown in the HUD
