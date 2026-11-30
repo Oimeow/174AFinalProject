@@ -6,9 +6,9 @@ import {
 	CHUNK_SIZE, VIEW_DISTANCE, CHUNK_MARGIN,
 	CITY_NOISE_SCALE, CITY_EMPTY_BELOW, CITY_FULL_ABOVE,
 	MAX_BUILDINGS_PER_CHUNK, BUILDING_GAP, TOWER_CHANCE, COTTAGE, TOWER,
-	TARGET_RANGE, MIN_SHARDS, MAX_SHARDS, CLICK_STRENGTH,
+	TARGET_RANGE, MIN_REACH, MAX_REACH, WEAK_SHARD_VOLUME, STRONG_SHARD_VOLUME, MIN_SHARDS, MAX_SHARDS, CLICK_STRENGTH,
 } from '../constants.js';
-import { pickShardSeeds, voronoiSolids } from '../systems/fracture.js';
+import { boundsOf, breakShards, pickShardSeeds, pickShellSeeds } from '../systems/fracture.js';
 import { SimplexNoise } from 'three/examples/jsm/math/SimplexNoise.js';
 import { createRandom, chunkSeed } from '../systems/random.js';
 import { createNpc, TALK_RADIUS } from '../models/npc.js';
@@ -337,29 +337,39 @@ export class SurfaceWorld {
 			this.renderer.domElement.requestPointerLock(); // first click: hides cursor, gives raw mouse movement. Esc releases.
 			return;
 		}
-		// Mouse already captured: a click breaks whatever you're aiming at (once; already-cracked buildings are skipped).
-		if (this.target && !this.target.shards) this.shatter(this.target, this.targetPoint, CLICK_STRENGTH);
+		// Mouse already captured: a click breaks whatever you're aiming at.
+		if (this.target) this.shatter(this.target, this.targetPoint, CLICK_STRENGTH);
 	};
 
 	/**
-	 * Break a building into shards around the spot that got hit. For now it only draws the crack lines;
+	 * Break a building into shards around the spot that got hit, can be done again and again. For now it only draws the crack lines;
 	 * the shards are saved on the record so a physics step can make them fall later.
 	 * @param {object} building record from this.chunks
 	 * @param {THREE.Vector3} worldPoint where the crosshair ray hit it
-	 * @param {number} strength how hard the hit is, 0..1. Stronger -> more, smaller shards
+	 * @param {number} strength how hard the hit is, 0..1. Stronger -> breaks farther, into more shards
 	 */
 	shatter(building, worldPoint, strength) {
 		// Shard math happens in the building's own space (feet at 0,0,0), same as its parts.
 		const impact = building.model.worldToLocal(worldPoint.clone()); // clone: worldToLocal overwrites what it's given
-		const solids = getSolids(building.model);
-
-		// The box around the whole building, roof included, so shards are spread over all of it.
-		const bounds = new THREE.Box3();
-		for (const point of solids.flatMap((solid) => solid.faces.flat())) bounds.expandByPoint(point);
+		if (!building.shards) { // first hit: the whole building is one piece that's still standing
+			const solids = getSolids(building.model);
+			building.shards = [{ broken: false, pieces: solids }];
+			building.bounds = boundsOf(solids); // box around the whole building, roof included
+		}
 
 		// Slide between the min and max by strength (clamped so something like 1.5 can't go past the max).
-		const shardCount = Math.round(THREE.MathUtils.lerp(MIN_SHARDS, MAX_SHARDS, THREE.MathUtils.clamp(strength, 0, 1)));
-		building.shards = voronoiSolids(solids, pickShardSeeds(bounds.min, bounds.max, impact, shardCount));
+		const power = THREE.MathUtils.clamp(strength, 0, 1);
+		const reach = THREE.MathUtils.lerp(MIN_REACH, MAX_REACH, power);
+
+		// How much building is in reach: where the cube around the hit overlaps the building's box. Bigger building -> more
+		// to break -> more shards, and stronger hits also make smaller shards.
+		const hitCube = new THREE.Box3().setFromCenterAndSize(impact, new THREE.Vector3().setScalar(2 * reach));
+		const overlap = hitCube.intersect(building.bounds).getSize(new THREE.Vector3());
+		const shardVolume = THREE.MathUtils.lerp(WEAK_SHARD_VOLUME, STRONG_SHARD_VOLUME, power);
+		const shardCount = Math.round(THREE.MathUtils.clamp(overlap.x * overlap.y * overlap.z / shardVolume, MIN_SHARDS, MAX_SHARDS));
+
+		const seeds = pickShardSeeds(building.bounds.min, building.bounds.max, impact, shardCount, reach);
+		building.shards = breakShards(building.shards, impact, reach, seeds, pickShellSeeds(impact, reach));
 		showCracks(building.model, building.shards);
 	}
 

@@ -30,6 +30,10 @@ export const TOWER = { minWidth: 6, maxWidth: 9, minHeight: 10, maxHeight: 24 };
 
 // destruction
 export const TARGET_RANGE = 25;          // how far away (units) you can aim at a building
-export const MIN_SHARDS = 5;             // pieces a building breaks into from the weakest hit (strength 0)
-export const MAX_SHARDS = 55;            // ...and from the strongest (strength 1)
-export const CLICK_STRENGTH = 0.5;       // strength of a click, 0..1 (0.5 -> 30 pieces)
+export const MIN_REACH = 1;              // how far (units) the weakest hit (strength 0) breaks things
+export const MAX_REACH = 8;              // ...and the strongest (strength 1)
+export const WEAK_SHARD_VOLUME = 8;      // about how big (cubic units) shards from the weakest hit are
+export const STRONG_SHARD_VOLUME = 4;    // ...and from the strongest
+export const MIN_SHARDS = 5;             // limits on how many shards one hit makes, no matter the volumes above
+export const MAX_SHARDS = 120;
+export const CLICK_STRENGTH = 0.5;       // strength of a click, 0..1

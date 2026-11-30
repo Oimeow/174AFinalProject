@@ -200,14 +200,21 @@ export function getSolids(building) {
 }
 
 /**
- * Draw the shard edges on a building as dark crack lines.
+ * Draw the broken shards' edges on a building as dark crack lines, replacing the ones from an earlier hit.
  * @param {THREE.Group} building from createCottage() or createTower()
- * @param {{ faces: THREE.Vector3[][] }[][]} shards from voronoiSolids(), in the building's own space
+ * @param {{ broken: boolean, pieces: { faces: THREE.Vector3[][] }[] }[]} shards from breakShards(), in the building's own space
  */
 export function showCracks(building, shards) {
+	const old = building.userData.cracks;
+	if (old) {
+		building.remove(old);
+		old.geometry.dispose();
+		old.material.dispose();
+	}
+
 	// LineSegments draws a separate line for every pair of points: [a, b, c, d] -> a-b and c-d.
 	const points = [];
-	for (const piece of shards.flat()) { // all the shards' pieces in one list
+	for (const piece of shards.filter((shard) => shard.broken).flatMap((shard) => shard.pieces)) { // all the broken pieces in one list
 		for (const face of piece.faces) {
 			for (let i = 0; i < face.length; i++) points.push(face[i], face[(i + 1) % face.length]); // each edge of the loop
 		}
@@ -216,7 +223,9 @@ export function showCracks(building, shards) {
 		new THREE.BufferGeometry().setFromPoints(points),
 		new THREE.LineBasicMaterial({ color: 0x222222 })
 	);
+	cracks.raycast = () => {}; // crosshair ignores the lines (it counts as hitting a line from up to 1 unit away, so aim would be off)
 	building.add(cracks);
+	building.userData.cracks = cracks;
 
 	// The cracks on the outside lie exactly on the wall surface, so walls and lines would flicker (z-fighting).
 	// polygonOffset nudges the building's faces a hair away from the camera in the depth test, so lines on the

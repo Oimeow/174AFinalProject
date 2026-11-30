@@ -4,61 +4,131 @@
 
 import * as THREE from 'three';
 
-const NEAR_FRACTION = 0.7; // share of seeds crowded around the impact; the rest are spread over the whole box
-const NEAR_SPREAD = 0.35;  // how far the crowd reaches, as a fraction of the box's longest side
+const SHELL_COUNT = 32;     // seeds in the shell around a hit, see pickShellSeeds()
+// Limits for hitting loose shards again (or clicking would never stop adding pieces).
+const MIN_SPLIT_SIZE = 1.5; // shards with every side shorter than this don't split any further
+const MAX_SPLIT = 3;        // a loose shard splits into at most this many
+const MAX_LOOSE = 400;      // a building with this many loose shards stops splitting them
 
 /**
- * Pick the shard centers ("seeds"). Most crowd around the impact, so shards are small there and get
- * bigger farther away.
+ * Pick the shard centers ("seeds"): random spots inside the box, within reach of the impact. They get more
+ * crowded toward the impact, so shards are smallest there.
  * @param {THREE.Vector3} min box corner (smallest x, y, z)
  * @param {THREE.Vector3} max opposite corner
  * @param {THREE.Vector3} impact where it got hit, same space as min/max
  * @param {number} count how many shards
+ * @param {number} reach how far from the impact things break
  * @param {() => number} [rng] random generator, Math.random by default
- * @returns {THREE.Vector3[]} seeds, all inside the box
+ * @returns {THREE.Vector3[]} seeds, all inside the box (at least 1, can be a bit fewer than count)
  */
-export function pickShardSeeds(min, max, impact, count, rng = Math.random) {
-	const size = new THREE.Vector3().subVectors(max, min);
-	const spread = Math.max(size.x, size.y, size.z) * NEAR_SPREAD;
-	const anywhere = () => new THREE.Vector3(
-		THREE.MathUtils.lerp(min.x, max.x, rng()),
-		THREE.MathUtils.lerp(min.y, max.y, rng()),
-		THREE.MathUtils.lerp(min.z, max.z, rng())
-	);
-
+export function pickShardSeeds(min, max, impact, count, reach, rng = Math.random) {
 	const seeds = [];
 	for (let i = 0; i < count; i++) {
-		if (i >= count * NEAR_FRACTION) {
-			seeds.push(anywhere()); // far seeds -> the big chunks
-			continue;
+		// Random direction from the impact, random distance. The impact is on the surface, so about half land
+		// outside the box: retry those.
+		for (let tries = 0; tries < 20; tries++) {
+			const candidate = impact.clone().addScaledVector(randomDirection(rng), reach * rng());
+			if (!insideBox(candidate, min, max)) continue;
+			seeds.push(candidate);
+			break;
 		}
+	}
+	if (seeds.length === 0) seeds.push(impact.clone().clamp(min, max)); // super unlucky: just use the impact itself
+	return seeds;
+}
 
-		// Near seeds: random direction from the impact, distance skewed short (a 0..1 number squared leans toward 0,
-		// so most land close). The impact is on the surface, so about half land outside the box: retry those.
-		let point = null;
-		for (let tries = 0; tries < 20 && !point; tries++) {
-			const candidate = impact.clone().addScaledVector(randomDirection(rng), spread * rng() ** 2);
-			if (insideBox(candidate, min, max)) point = candidate;
-		}
-		seeds.push(point ?? impact.clone().clamp(min, max)); // super unlucky: just use the impact itself
+/**
+ * Seeds on a rough sphere around a hit, outside its reach. They don't make shards, they keep the hit local: without
+ * them the outermost shards would own everything out to the far end of the building.
+ * @param {THREE.Vector3} impact
+ * @param {number} reach
+ * @param {() => number} [rng] random generator, Math.random by default
+ * @returns {THREE.Vector3[]}
+ */
+export function pickShellSeeds(impact, reach, rng = Math.random) {
+	const seeds = [];
+	const goldenAngle = Math.PI * (3 - Math.sqrt(5)); // turning by this each step spreads points evenly over a sphere ("Fibonacci sphere")
+	for (let i = 0; i < SHELL_COUNT; i++) {
+		const y = 1 - 2 * (i + 0.5) / SHELL_COUNT; // top to bottom, 1..-1
+		const ring = Math.sqrt(1 - y * y);         // radius of the sphere at that height
+		const direction = new THREE.Vector3(ring * Math.cos(goldenAngle * i), y, ring * Math.sin(goldenAngle * i));
+		seeds.push(impact.clone().addScaledVector(direction, reach * (1.35 + rng() * 0.3))); // uneven distance -> jagged edge
 	}
 	return seeds;
 }
 
 /**
- * Split a whole building into one shard per seed: a shard is everything closer to its seed than to any other.
- * Every solid gets cut by the same seeds, so a crack carries on from one part into the next (wall -> roof).
+ * Hit a building: break the parts within reach of the impact. Works on a whole building and on one that's already cracked.
+ * Every part gets cut by the same seeds, so a crack carries on from one part into the next (wall -> roof).
  * That means one shard can be a few pieces, like a chunk of wall with the bit of roof above it.
- * @param {{ mesh: THREE.Mesh, faces: THREE.Vector3[][] }[]} solids convex shapes, from getSolids()
+ * @param {{ broken: boolean, pieces: { mesh: THREE.Mesh, faces: THREE.Vector3[][] }[] }[]} shards broken = false is
+ *   the part of the building that's still standing (a new building is one of those, with all its solids as pieces)
+ * @param {THREE.Vector3} impact
+ * @param {number} reach
  * @param {THREE.Vector3[]} seeds from pickShardSeeds()
- * @returns {{ mesh: THREE.Mesh, faces: THREE.Vector3[][] }[][]} shards -> pieces (mesh = the part it broke off of)
+ * @param {THREE.Vector3[]} shell from pickShellSeeds()
+ * @returns {object[]} the new shards, same shape
  */
-export function voronoiSolids(solids, seeds) {
-	return seeds
-		.map((seed) => solids
-			.map(({ mesh, faces }) => ({ mesh, faces: voronoiCell(faces, seed, seeds) }))
-			.filter((piece) => piece.faces.length > 0)) // this seed's shard doesn't reach that solid
-		.filter((shard) => shard.length > 0); // a seed in the empty air next to the roof might not get anything
+export function breakShards(shards, impact, reach, seeds, shell) {
+	const result = [];
+	const looseCount = shards.filter((shard) => shard.broken).length;
+	let splitsLeft = MAX_LOOSE - looseCount; // how many more shards splitting loose ones can add
+	for (const { broken, pieces } of shards) {
+		const inReach = pieces.filter((piece) => boundsOf([piece]).distanceToPoint(impact) <= reach);
+
+		if (broken) {
+			// Already a loose shard: leave it if it's out of reach or tiny, otherwise split it between the few seeds closest to it.
+			const bounds = boundsOf(pieces);
+			const size = bounds.getSize(new THREE.Vector3());
+			if (splitsLeft <= 0 || inReach.length === 0 || Math.max(size.x, size.y, size.z) < MIN_SPLIT_SIZE) {
+				result.push({ broken, pieces });
+				continue;
+			}
+			const center = bounds.getCenter(new THREE.Vector3());
+			const closest = [...seeds] // copy, because sort changes the array
+				.sort((a, b) => a.distanceToSquared(center) - b.distanceToSquared(center))
+				.slice(0, MAX_SPLIT);
+			for (const seed of closest) {
+				const cell = cutPieces(pieces, seed, closest);
+				if (cell.length > 0) result.push({ broken: true, pieces: cell });
+			}
+			splitsLeft -= closest.length - 1; // 1 shard became closest.length
+			continue;
+		}
+
+		// Still standing: what the seeds own breaks off, what the shell owns stays standing (as does anything out of reach).
+		const allSeeds = [...seeds, ...shell];
+		const standing = pieces.filter((piece) => !inReach.includes(piece));
+		for (const seed of seeds) {
+			const cell = cutPieces(inReach, seed, allSeeds);
+			if (cell.length > 0) result.push({ broken: true, pieces: cell });
+		}
+		for (const seed of shell) standing.push(...cutPieces(inReach, seed, allSeeds));
+		if (standing.length > 0) result.push({ broken: false, pieces: standing });
+	}
+	return result;
+}
+
+/** What one seed owns of every piece. mesh is carried over, so a shard knows which part it broke off of. */
+function cutPieces(pieces, seed, seeds) {
+	return pieces
+		.map(({ mesh, faces }) => ({ mesh, faces: voronoiCell(faces, seed, seeds) }))
+		.filter((piece) => piece.faces.length > 0); // the seed's cell doesn't reach that piece
+}
+
+/**
+ * The box around some pieces.
+ * @param {{ faces: THREE.Vector3[][] }[]} pieces
+ * @returns {THREE.Box3}
+ */
+export function boundsOf(pieces) {
+	const bounds = new THREE.Box3();
+	for (const piece of pieces) {
+		for (const face of piece.faces) {
+			for (const point of face) bounds.expandByPoint(point);
+		}
+	}
+	return bounds;
 }
 
 /**
