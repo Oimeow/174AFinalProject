@@ -30,4 +30,6 @@ export const TOWER = { minWidth: 6, maxWidth: 9, minHeight: 10, maxHeight: 24 };
 
 // destruction
 export const TARGET_RANGE = 25;          // how far away (units) you can aim at a building
-export const SHARD_COUNT = 30;           // pieces a building breaks into
+export const MIN_SHARDS = 5;             // pieces a building breaks into from the weakest hit (strength 0)
+export const MAX_SHARDS = 55;            // ...and from the strongest (strength 1)
+export const CLICK_STRENGTH = 0.5;       // strength of a click, 0..1 (0.5 -> 30 pieces)

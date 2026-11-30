@@ -6,7 +6,7 @@ import {
 	CHUNK_SIZE, VIEW_DISTANCE, CHUNK_MARGIN,
 	CITY_NOISE_SCALE, CITY_EMPTY_BELOW, CITY_FULL_ABOVE,
 	MAX_BUILDINGS_PER_CHUNK, BUILDING_GAP, TOWER_CHANCE, COTTAGE, TOWER,
-	TARGET_RANGE, SHARD_COUNT,
+	TARGET_RANGE, MIN_SHARDS, MAX_SHARDS, CLICK_STRENGTH,
 } from '../constants.js';
 import { pickShardSeeds, voronoiSolids } from '../systems/fracture.js';
 import { SimplexNoise } from 'three/examples/jsm/math/SimplexNoise.js';
@@ -338,7 +338,7 @@ export class SurfaceWorld {
 			return;
 		}
 		// Mouse already captured: a click breaks whatever you're aiming at (once; already-cracked buildings are skipped).
-		if (this.target && !this.target.shards) this.shatter(this.target, this.targetPoint);
+		if (this.target && !this.target.shards) this.shatter(this.target, this.targetPoint, CLICK_STRENGTH);
 	};
 
 	/**
@@ -346,8 +346,9 @@ export class SurfaceWorld {
 	 * the shards are saved on the record so a physics step can make them fall later.
 	 * @param {object} building record from this.chunks
 	 * @param {THREE.Vector3} worldPoint where the crosshair ray hit it
+	 * @param {number} strength how hard the hit is, 0..1. Stronger -> more, smaller shards
 	 */
-	shatter(building, worldPoint) {
+	shatter(building, worldPoint, strength) {
 		// Shard math happens in the building's own space (feet at 0,0,0), same as its parts.
 		const impact = building.model.worldToLocal(worldPoint.clone()); // clone: worldToLocal overwrites what it's given
 		const solids = getSolids(building.model);
@@ -356,7 +357,9 @@ export class SurfaceWorld {
 		const bounds = new THREE.Box3();
 		for (const point of solids.flatMap((solid) => solid.faces.flat())) bounds.expandByPoint(point);
 
-		building.shards = voronoiSolids(solids, pickShardSeeds(bounds.min, bounds.max, impact, SHARD_COUNT));
+		// Slide between the min and max by strength (clamped so something like 1.5 can't go past the max).
+		const shardCount = Math.round(THREE.MathUtils.lerp(MIN_SHARDS, MAX_SHARDS, THREE.MathUtils.clamp(strength, 0, 1)));
+		building.shards = voronoiSolids(solids, pickShardSeeds(bounds.min, bounds.max, impact, shardCount));
 		showCracks(building.model, building.shards);
 	}
 
