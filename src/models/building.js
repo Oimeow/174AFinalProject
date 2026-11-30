@@ -2,6 +2,8 @@ import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import { createRandom } from '../systems/random.js';
 
+const Y_AXIS = new THREE.Vector3(0, 1, 0);
+
 // Plain parts are all this one 1x1x1 box, scaled to size. Shared so it's only sent to the GPU once.
 const BOX = new THREE.BoxGeometry(1, 1, 1);
 
@@ -25,6 +27,13 @@ const STONE_OUTSET = 0.15;    // how far the base sticks out past the walls, on 
 const BEAM_COLOR = 0x5a3d28;  // dark wood
 const BEAM_SIZE = 0.3;        // corner beams are this thick
 const BEAM_OUTSET = 0.08;     // how far they stick out. Less than STONE_OUTSET, so they stand on the base
+const DOOR_COLOR = 0x8a4b32;  // reddish wood
+const KNOB_COLOR = 0xd9b44a;  // brass
+const DOOR_WIDTH = 1.1;
+const DOOR_HEIGHT = 2.1;      // a person is 2
+const FRAME_SIZE = 0.15;      // how much of the frame shows around the door
+const FRAME_OUTSET = 0.2;     // how far the frame sticks out of the wall. More than STONE_OUTSET, or the base would cover it
+const DOOR_OUTSET = 0.25;     // the door sticks out a bit more than its frame
 
 // Phong settings. specular = highlight color/strength, shininess = highlight tightness (Three.js default 30).
 const WOOD = { specular: 0x111111, shininess: 5 };   // faint, wide highlight -> rough
@@ -39,16 +48,17 @@ const SHINGLE_TEXTURE = createTexture(paintShingles);
 const STONE_TEXTURE = createTexture(paintStones);
 
 /**
- * A wooden cottage: plank walls on a stone base, beams at the corners and a pitched roof.
+ * A wooden cottage: plank walls on a stone base, beams at the corners, a door on a random side and a pitched roof.
  * Feet at y = 0, centered on x = z = 0 (same as the NPC), so move the group to place it.
  * Every part has to be a direct child of the group, the crosshair code looks at hit.object.parent.
  * @param {number} width walls along x
  * @param {number} depth walls along z
  * @param {number} height walls only, the roof sits on top of this
  * @param {THREE.Color} color wood color
+ * @param {() => number} styleRng generator for the details, so a cottage looks the same on every load
  * @returns {THREE.Group} the whole cottage
  */
-export function createCottage(width, depth, height, color) {
+export function createCottage(width, depth, height, color, styleRng) {
 	const cottage = new THREE.Group();
 	const wallMaterial = new THREE.MeshPhongMaterial({ ...WOOD, color, map: PLANK_TEXTURE });
 	const roofMaterial = new THREE.MeshPhongMaterial({ ...WOOD, color: ROOF_COLOR, map: SHINGLE_TEXTURE });
@@ -65,10 +75,11 @@ export function createCottage(width, depth, height, color) {
 	base.position.y = STONE_HEIGHT / 2;
 	cottage.add(base);
 
-	cottage.add(new THREE.Mesh(
-		createCornerBeams(width, depth, height),
-		new THREE.MeshPhongMaterial({ ...WOOD, color: BEAM_COLOR })
-	));
+	const beamMaterial = new THREE.MeshPhongMaterial({ ...WOOD, color: BEAM_COLOR });
+	cottage.add(new THREE.Mesh(createCornerBeams(width, depth, height), beamMaterial));
+
+	const side = Math.floor(styleRng() * 4); // 0..3, see createDoor()
+	cottage.add(...createDoor(width, depth, side, beamMaterial));
 
 	// The ridge runs along the longer side. Everything below is built with the ridge along z, then turned if it should be x.
 	const ridgeAlongX = width > depth;
@@ -267,6 +278,40 @@ function createCornerBeams(width, depth, height) {
 		}
 	}
 	return mergeGeometries(beams);
+}
+
+/**
+ * A door in the middle of one wall: a frame, the door in front of it and a knob. Looks only, it doesn't open.
+ * Placed as if it was on the +z wall, then turned around the middle of the house to the side it should be on.
+ * @param {number} width walls along x
+ * @param {number} depth walls along z
+ * @param {number} side 0 = +z, 1 = +x, 2 = -z, 3 = -x (quarter turns)
+ * @param {THREE.Material} frameMaterial
+ * @returns {THREE.Mesh[]} the parts, to add to the cottage
+ */
+function createDoor(width, depth, side, frameMaterial) {
+	const turn = side * Math.PI / 2;
+	const wall = (side % 2 === 0 ? depth : width) / 2; // middle of the house to the wall: z walls for even sides, x walls for odd
+
+	const place = (mesh, x, y, z) => {
+		mesh.position.set(x, y, z).applyAxisAngle(Y_AXIS, turn);
+		mesh.rotation.y = turn;
+		return mesh;
+	};
+
+	// All boxes are centered on the wall's surface, so half is inside the wall and the other half sticks out.
+	const frame = part(frameMaterial, DOOR_WIDTH + 2 * FRAME_SIZE, DOOR_HEIGHT + FRAME_SIZE, 2 * FRAME_OUTSET);
+	const door = new THREE.Mesh(
+		createTiledBox(DOOR_WIDTH, DOOR_HEIGHT, 2 * DOOR_OUTSET),
+		new THREE.MeshPhongMaterial({ ...WOOD, color: DOOR_COLOR, map: PLANK_TEXTURE })
+	);
+	const knob = part(new THREE.MeshPhongMaterial({ ...METAL, color: KNOB_COLOR }), 0.1, 0.1, 0.1);
+
+	return [
+		place(frame, 0, (DOOR_HEIGHT + FRAME_SIZE) / 2, wall),
+		place(door, 0, DOOR_HEIGHT / 2, wall),
+		place(knob, DOOR_WIDTH / 2 - 0.15, DOOR_HEIGHT * 0.45, wall + DOOR_OUTSET + 0.03), // near the right edge, a bit below the middle
+	];
 }
 
 /**

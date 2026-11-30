@@ -249,7 +249,7 @@ export class SurfaceWorld {
 			const color = new THREE.Color(palette[Math.floor(styleRng() * palette.length)]);
 			const model = isTower
 				? createTower(width, depth, height, color, styleRng)
-				: createCottage(width, depth, height, color);
+				: createCottage(width, depth, height, color, styleRng);
 			model.position.set(x, 0, z); // the model's feet are already at y = 0
 			this.scene.add(model);
 			const building = { model, x, z, width, depth, height };
