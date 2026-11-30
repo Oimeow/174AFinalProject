@@ -8,11 +8,11 @@ import {
 	MAX_BUILDINGS_PER_CHUNK, BUILDING_GAP, TOWER_CHANCE, COTTAGE, TOWER,
 	TARGET_RANGE, SHARD_COUNT,
 } from '../constants.js';
-import { pickShardSeeds, voronoiBox } from '../systems/fracture.js';
+import { pickShardSeeds, voronoiSolids } from '../systems/fracture.js';
 import { SimplexNoise } from 'three/examples/jsm/math/SimplexNoise.js';
 import { createRandom, chunkSeed } from '../systems/random.js';
 import { createNpc, TALK_RADIUS } from '../models/npc.js';
-import { createCottage, createTower, disposeBuilding, setBuildingHighlight, showCracks } from '../models/building.js';
+import { createCottage, createTower, disposeBuilding, getSolids, setBuildingHighlight, showCracks } from '../models/building.js';
 
 const Y_AXIS = new THREE.Vector3(0, 1, 0);
 const MAX_PITCH = Math.PI / 2 - 0.01; // slightly less than straight up/down so the view can't flip over
@@ -350,11 +350,13 @@ export class SurfaceWorld {
 	shatter(building, worldPoint) {
 		// Shard math happens in the building's own space (feet at 0,0,0), same as its parts.
 		const impact = building.model.worldToLocal(worldPoint.clone()); // clone: worldToLocal overwrites what it's given
-		// The walls' box. The roof slab/unit aren't broken up (yet).
-		const min = new THREE.Vector3(-building.width / 2, 0, -building.depth / 2);
-		const max = new THREE.Vector3(building.width / 2, building.height, building.depth / 2);
+		const solids = getSolids(building.model);
 
-		building.shards = voronoiBox(min, max, pickShardSeeds(min, max, impact, SHARD_COUNT));
+		// The box around the whole building, roof included, so shards are spread over all of it.
+		const bounds = new THREE.Box3();
+		for (const point of solids.flatMap((solid) => solid.faces.flat())) bounds.expandByPoint(point);
+
+		building.shards = voronoiSolids(solids, pickShardSeeds(bounds.min, bounds.max, impact, SHARD_COUNT));
 		showCracks(building.model, building.shards);
 	}
 

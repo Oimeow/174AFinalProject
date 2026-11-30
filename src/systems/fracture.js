@@ -1,5 +1,5 @@
-// Breaking a box into shards (a "Voronoi fracture").
-// Pure math, no rendering: a shard is a list of faces, a face is a loop of corner points (THREE.Vector3).
+// Breaking a building into shards (a "Voronoi fracture").
+// Pure math, no rendering: a piece of a shard is a list of faces, a face is a loop of corner points (THREE.Vector3).
 // Faces wind counterclockwise seen from outside, so they can become real meshes later (physics step).
 
 import * as THREE from 'three';
@@ -46,26 +46,36 @@ export function pickShardSeeds(min, max, impact, count, rng = Math.random) {
 }
 
 /**
- * Split a box into one convex shard per seed: each shard is every point closer to its seed than to any other.
- * Start each shard as the whole box, then for every other seed slice along the halfway plane between the two
- * seeds and throw away the far side.
- * @param {THREE.Vector3} min box corner
- * @param {THREE.Vector3} max opposite corner
+ * Split a whole building into one shard per seed: a shard is everything closer to its seed than to any other.
+ * Every solid gets cut by the same seeds, so a crack carries on from one part into the next (wall -> roof).
+ * That means one shard can be a few pieces, like a chunk of wall with the bit of roof above it.
+ * @param {{ mesh: THREE.Mesh, faces: THREE.Vector3[][] }[]} solids convex shapes, from getSolids()
  * @param {THREE.Vector3[]} seeds from pickShardSeeds()
- * @returns {THREE.Vector3[][][]} shards -> faces -> corner points
+ * @returns {{ mesh: THREE.Mesh, faces: THREE.Vector3[][] }[][]} shards -> pieces (mesh = the part it broke off of)
  */
-export function voronoiBox(min, max, seeds) {
-	return seeds.map((seed) => {
-		let faces = boxFaces(min, max);
-		for (const other of seeds) {
-			const normal = new THREE.Vector3().subVectors(other, seed); // points from this seed toward the other
-			if (normal.lengthSq() < 1e-12) continue; // same seed (or same spot): no plane between them
-			normal.normalize();
-			const midpoint = seed.clone().add(other).multiplyScalar(0.5);
-			faces = clipConvex(faces, normal, normal.dot(midpoint));
-		}
-		return faces;
-	});
+export function voronoiSolids(solids, seeds) {
+	return seeds
+		.map((seed) => solids
+			.map(({ mesh, faces }) => ({ mesh, faces: voronoiCell(faces, seed, seeds) }))
+			.filter((piece) => piece.faces.length > 0)) // this seed's shard doesn't reach that solid
+		.filter((shard) => shard.length > 0); // a seed in the empty air next to the roof might not get anything
+}
+
+/**
+ * The part of a convex shape that's closer to seed than to any other seed.
+ * Start with the whole shape, then for every other seed slice along the halfway plane between the two
+ * seeds and throw away the far side.
+ */
+function voronoiCell(faces, seed, seeds) {
+	for (const other of seeds) {
+		const normal = new THREE.Vector3().subVectors(other, seed); // points from this seed toward the other
+		if (normal.lengthSq() < 1e-12) continue; // same seed (or same spot): no plane between them
+		normal.normalize();
+		const midpoint = seed.clone().add(other).multiplyScalar(0.5);
+		faces = clipConvex(faces, normal, normal.dot(midpoint));
+		if (faces.length === 0) break; // nothing left to cut
+	}
+	return faces;
 }
 
 /**
@@ -120,19 +130,6 @@ function uniquePoints(points) {
 		if (!unique.some((q) => q.distanceToSquared(p) < 1e-10)) unique.push(p);
 	}
 	return unique;
-}
-
-/** The 6 faces of a box, each a loop of 4 corners, counterclockwise seen from outside. */
-function boxFaces(min, max) {
-	const c = (x, y, z) => new THREE.Vector3(x ? max.x : min.x, y ? max.y : min.y, z ? max.z : min.z); // 0 = min, 1 = max
-	return [
-		[c(1, 0, 0), c(1, 1, 0), c(1, 1, 1), c(1, 0, 1)], // +x
-		[c(0, 0, 0), c(0, 0, 1), c(0, 1, 1), c(0, 1, 0)], // -x
-		[c(0, 1, 0), c(0, 1, 1), c(1, 1, 1), c(1, 1, 0)], // +y (top)
-		[c(0, 0, 0), c(1, 0, 0), c(1, 0, 1), c(0, 0, 1)], // -y (bottom)
-		[c(0, 0, 1), c(1, 0, 1), c(1, 1, 1), c(0, 1, 1)], // +z
-		[c(0, 0, 0), c(0, 1, 0), c(1, 1, 0), c(1, 0, 0)], // -z
-	];
 }
 
 /** A random direction, equally likely to point anywhere (uniform on a sphere). */

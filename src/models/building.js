@@ -170,15 +170,45 @@ export function setBuildingHighlight(building, on) {
 }
 
 /**
+ * The building as a list of convex solids, in its own space, so it can be cut up. Boxes, plus the gables.
+ * A solid is a list of faces, a face is a loop of corners, counterclockwise seen from outside.
+ * @param {THREE.Group} building from createCottage() or createTower()
+ * @returns {{ mesh: THREE.Mesh, faces: THREE.Vector3[][] }[]} mesh = the part the solid belongs to
+ */
+export function getSolids(building) {
+	const solids = [];
+	for (const mesh of building.children) {
+		if (!mesh.isMesh) continue;
+		mesh.updateMatrix(); // the part's position/rotation/scale inside the building
+		const { position } = mesh.geometry.attributes;
+		const toFaces = (loops) => loops.map((loop) => loop.map((i) =>
+			new THREE.Vector3().fromBufferAttribute(position, i).applyMatrix4(mesh.matrix)));
+
+		// Gables list their own faces. Everything else is made of boxes: 4 corners per face, 6 faces per box.
+		if (mesh.geometry.userData.faces) {
+			solids.push({ mesh, faces: toFaces(mesh.geometry.userData.faces) });
+			continue;
+		}
+		for (let box = 0; box < position.count; box += 24) { // corner beams are 4 boxes in one geometry
+			const loops = [];
+			// BoxGeometry's corners go in a Z shape (top left, top right, bottom left, bottom right), 0-2-3-1 walks around it.
+			for (let i = box; i < box + 24; i += 4) loops.push([i, i + 2, i + 3, i + 1]);
+			solids.push({ mesh, faces: toFaces(loops) });
+		}
+	}
+	return solids;
+}
+
+/**
  * Draw the shard edges on a building as dark crack lines.
  * @param {THREE.Group} building from createCottage() or createTower()
- * @param {THREE.Vector3[][][]} shards from voronoiBox(), in the building's own space
+ * @param {{ faces: THREE.Vector3[][] }[][]} shards from voronoiSolids(), in the building's own space
  */
 export function showCracks(building, shards) {
 	// LineSegments draws a separate line for every pair of points: [a, b, c, d] -> a-b and c-d.
 	const points = [];
-	for (const shard of shards) {
-		for (const face of shard) {
+	for (const piece of shards.flat()) { // all the shards' pieces in one list
+		for (const face of piece.faces) {
 			for (let i = 0; i < face.length; i++) points.push(face[i], face[(i + 1) % face.length]); // each edge of the loop
 		}
 	}
@@ -256,6 +286,14 @@ function createGables(span, length, bottom, top) {
 	geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
 	geometry.setAttribute('uv', new THREE.Float32BufferAttribute([...triangle, ...triangle], 2));
 	geometry.computeVertexNormals(); // needed for lighting
+
+	// Only the two triangles are drawn, but for shattering it counts as a solid block (the attic). Numbers = corners above.
+	geometry.userData.faces = [
+		[0, 1, 2], [3, 4, 5], // the triangles
+		[0, 4, 3, 1],         // bottom
+		[1, 3, 5, 2],         // right slope
+		[0, 2, 5, 4],         // left slope
+	];
 	return geometry;
 }
 
