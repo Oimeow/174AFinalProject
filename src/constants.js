@@ -21,12 +21,19 @@ export const CITY_EMPTY_BELOW = -0.3;    // noise (-1..1) below this -> no build
 export const CITY_FULL_ABOVE = 0.6;      // noise above this -> full downtown
 
 // building generation
-export const MAX_BUILDINGS_PER_CHUNK = 14; // downtown; outskirts get fewer, open land gets 0
-export const BUILDING_MIN_WIDTH = 2;     // units (1 person)
-export const BUILDING_MAX_WIDTH = 8;     // units (4 people)
-export const BUILDING_MIN_HEIGHT = 2;    // units
-export const BUILDING_MAX_HEIGHT = 16;   // units (8 people)
+export const MAX_BUILDINGS_PER_CHUNK = 8; // downtown; outskirts get fewer, open land gets 0
+export const BUILDING_GAP = 2;           // at least this much space between buildings (room to walk, and doors don't get blocked)
+export const TOWER_CHANCE = 0.25;        // share of buildings that are towers in full downtown; fades to 0 toward the outskirts
+// sizes for each kind, in units (a person is 2 tall). Widths are used for both x and z, heights are walls only, no roof
+export const COTTAGE = { minWidth: 4, maxWidth: 7, minHeight: 3, maxHeight: 4.5 };
+export const TOWER = { minWidth: 6, maxWidth: 9, minHeight: 10, maxHeight: 24 };
 
 // destruction
 export const TARGET_RANGE = 25;          // how far away (units) you can aim at a building
-export const SHARD_COUNT = 30;           // pieces a building breaks into
+export const MIN_REACH = 1;              // how far (units) the weakest hit (strength 0) breaks things
+export const MAX_REACH = 8;              // ...and the strongest (strength 1)
+export const WEAK_SHARD_VOLUME = 8;      // about how big (cubic units) shards from the weakest hit are
+export const STRONG_SHARD_VOLUME = 4;    // ...and from the strongest
+export const MIN_SHARDS = 5;             // limits on how many shards one hit makes, no matter the volumes above
+export const MAX_SHARDS = 120;
+export const CLICK_STRENGTH = 0.5;       // strength of a click, 0..1
