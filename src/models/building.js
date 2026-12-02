@@ -236,7 +236,6 @@ export function showShards(building, shards) {
 		if (shard.model) continue; // didn't change
 		const bounds = boundsOf(shard.pieces);
 		shard.center = bounds.getCenter(new THREE.Vector3());
-		shard.bottom = bounds.min.y - shard.center.y;
 		shard.model = createShardMesh(shard.pieces, shard.center);
 		building.add(shard.model);
 	}

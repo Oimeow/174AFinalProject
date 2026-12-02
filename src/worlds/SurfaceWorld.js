@@ -11,7 +11,7 @@ import {
 import { breakShards, pickShardSeeds, pickShellSeeds, piecesInReach, volumeInReach } from '../systems/fracture.js';
 import { SimplexNoise } from 'three/examples/jsm/math/SimplexNoise.js';
 import { createRandom, chunkSeed } from '../systems/random.js';
-import { updateFalling } from '../systems/surfacePhysics.js';
+import { ShardPhysics } from '../systems/surfacePhysics.js';
 import { dropFloating } from '../systems/support.js';
 import { createNpc, TALK_RADIUS } from '../models/npc.js';
 import { createCottage, createTower, disposeBuilding, getSolids, setBuildingHighlight, showShards } from '../models/building.js';
@@ -71,7 +71,7 @@ export class SurfaceWorld {
 		// separately from the model so game logic (chunks, collision, destruction) doesn't have to recompute objects.
 		this.chunks = new Map();
 		this.currentChunk = null; // key of the chunk the player is standing in
-		this.falling = []; // shards in the air right now, from any building
+		this.physics = null; // made in enter(), holds the broken buildings and their loose shards
 
 		// Aiming: a ray shot from the camera through the crosshair. far = ignore anything past TARGET_RANGE.
 		this.raycaster = new THREE.Raycaster();
@@ -88,6 +88,7 @@ export class SurfaceWorld {
 	enter(params = {}) {
 		const planet = { ...DEFAULT_PARAMS, ...params }; // defaults - ... in js just means use params defined above, overridden by whatever was passed in
 		this.planet = planet;
+		this.physics = new ShardPhysics(planet.gravity);
 		this.hud.setPlanet(planet.name);
 		this.hud.setSeed(planet.seed);
 
@@ -271,6 +272,7 @@ export class SurfaceWorld {
 	unloadChunk(key) {
 		for (const building of this.chunks.get(key).buildings) {
 			this.scene.remove(building.model);
+			this.physics.removeBuilding(building);
 			disposeBuilding(building.model);
 		}
 		this.chunks.delete(key);
@@ -294,7 +296,7 @@ export class SurfaceWorld {
 		}
 
 		this.updateChunks();
-		this.falling = updateFalling(this.falling, this.planet.gravity, dt);
+		this.physics.step(dt);
 		this.updateTarget();
 
 		// Ground + grid follow the player. Snapped to whole grid squares so the lines stay put
@@ -375,11 +377,7 @@ export class SurfaceWorld {
 		building.shards = dropFloating(shards, standing); // parts left hanging in the air break off too
 		showShards(building.model, building.shards);
 
-		for (const shard of building.shards) {
-			if (!shard.broken || shard.velocity) continue; // still standing, or already fell/falling from an earlier hit
-			shard.velocity = new THREE.Vector3();
-			this.falling.push(shard);
-		}
+		this.physics.sync(building); // new shards start falling, the standing part gets rebuilt
 	}
 
 	handleMouseMove = (event) => {
@@ -424,7 +422,8 @@ export class SurfaceWorld {
 
 		this.scene.clear(); // remove everything from the scene so enter() starts fresh
 		this.chunks.clear(); // meshes gone now, so drop records of them too
-		this.falling = [];
+		this.physics.free();
+		this.physics = null;
 		this.currentChunk = null;
 		this.target = null;
 		this.targetPoint = null;
