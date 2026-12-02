@@ -4,7 +4,7 @@ import * as THREE from 'three';
 import {
 	EYE_HEIGHT, WALK_SPEED, SPRINT_SPEED, FOV, SPRINT_FOV, FOV_EASE, JUMP_SPEED, MOUSE_SENSITIVITY,
 	CHUNK_SIZE, VIEW_DISTANCE, CHUNK_MARGIN,
-	CITY_NOISE_SCALE, CITY_EMPTY_BELOW, CITY_FULL_ABOVE,
+	CITY_NOISE_SCALE, CITY_EMPTY_BELOW, CITY_FULL_ABOVE, HILL_HEIGHT, HILL_SCALE, HILLS_FULL_BELOW, HILLS_GONE_ABOVE, TERRAIN_CELLS,
 	MAX_BUILDINGS_PER_CHUNK, BUILDING_GAP, TOWER_CHANCE, COTTAGE, TOWER,
 	TARGET_RANGE, MIN_REACH, MAX_REACH, WEAK_SHARD_VOLUME, STRONG_SHARD_VOLUME, MIN_SHARDS, MAX_SHARDS, CLICK_STRENGTH, MAX_BLAST_SPEED,
 	THROW_SPEED, BOMB_RADIUS, BOMB_STRENGTH,
@@ -31,7 +31,7 @@ const FLASH_LIGHT_RANGE = 30;  // and how far that light reaches
 const BLINK_RATE = 4;          // bomb light blinks per second
 const NPC_POSITION = new THREE.Vector3(5, 0, -5); // in front of spawn, off to the right
 const GRID_SPACING = 2; // visual only distance between the ground grid lines
-const GROUND_SIZE = (2 * VIEW_DISTANCE + 1) * CHUNK_SIZE; // covers every loaded chunk (5 chunks across = 160 units)
+const SPAWN_FLAT_RADIUS = 15; // ground is flat this close to spawn (the NPC stands here), hills fade in by 2.5x this
 
 /** Map key for a chunk, e.g. chunkKey(3, -2) -> "3,-2". */
 const chunkKey = (cx, cz) => `${cx},${cz}`;
@@ -125,26 +125,17 @@ export class SurfaceWorld {
 		this.scene.add(this.flashLight);
 		this.flashes = []; // explosion fireballs still fading: { mesh, age }
 
-		// The ground isn't infinite, it just follows the player around (see update()).
-		this.ground = new THREE.Mesh(
-			new THREE.PlaneGeometry(GROUND_SIZE, GROUND_SIZE),
-			new THREE.MeshPhongMaterial({ color: planet.groundColor })
-		);
-
-		this.ground.rotation.x = -Math.PI / 2; // PlaneGeometry faces +Z by default; lay it flat facing +Y
-		this.scene.add(this.ground);
-
-		// Faint grid so you can tell you're moving on untextured floor.
-		this.grid = new THREE.GridHelper(GROUND_SIZE, GROUND_SIZE / GRID_SPACING, 0x000000, 0x000000);
-		this.grid.material.transparent = true;
-		this.grid.material.opacity = 0.15;
-
-		this.grid.position.y = 0.01; // just above the ground so the two don't flicker (z-fighting hehe)
-		this.scene.add(this.grid);
+		// The ground: every chunk gets its own piece of hilly ground (see buildTerrain()), all sharing this material.
+		// The faint grid is a texture now, so its lines follow the hills.
+		this.groundTexture = createGridTexture();
+		this.groundTexture.repeat.set(CHUNK_SIZE / GRID_SPACING, CHUNK_SIZE / GRID_SPACING); // one square per GRID_SPACING
+		this.groundTexture.anisotropy = this.renderer.capabilities.getMaxAnisotropy(); // keeps far lines sharp at low angles
+		this.groundMaterial = new THREE.MeshPhongMaterial({ color: planet.groundColor, map: this.groundTexture });
 
 		// Smooth noise that decides where the cities are. SimplexNoise shuffles itself with whatever
 		// .random() we hand it, so seeding that with the planet seed gives every planet its own city map.
 		this.cityNoise = new SimplexNoise({ random: createRandom(planet.seed) });
+		this.hillNoise = new SimplexNoise({ random: createRandom(planet.seed + 1) }); // its own, so hills don't follow cities
 
 		this.npc = createNpc();
 		this.npc.position.copy(NPC_POSITION);
@@ -215,6 +206,106 @@ export class SurfaceWorld {
 	}
 
 	/**
+	 * How high the ground is at a spot. Rolling hills out in the open, flat in town (so buildings sit level) and flat
+	 * around spawn. Never below 0.
+	 * @param {number} x world x
+	 * @param {number} z world z
+	 * @returns {number} height (units)
+	 */
+	terrainHeight(x, z) {
+		// Two layers of noise: big hills, plus smaller bumps on top (half the size, half as tall).
+		const big = this.hillNoise.noise(x / HILL_SCALE, z / HILL_SCALE);
+		const small = this.hillNoise.noise(x / (HILL_SCALE / 2) + 100, z / (HILL_SCALE / 2) + 100); // +100: a different spot in the noise
+		const hills = (big + small / 2) / 1.5 / 2 + 0.5; // -1.5..1.5 -> 0..1
+
+		// 1 out in the open, 0 in town. From the city noise itself (not cityDensity(), which is already 0 at the edge of
+		// town): a chunk counts its buildings at its middle, so its edges can be a bit past where the density hits 0.
+		const city = this.cityNoise.noise(x / CITY_NOISE_SCALE, z / CITY_NOISE_SCALE);
+		const open = 1 - THREE.MathUtils.smoothstep(city, HILLS_FULL_BELOW, HILLS_GONE_ABOVE);
+		const awayFromSpawn = THREE.MathUtils.smoothstep(Math.hypot(x, z), SPAWN_FLAT_RADIUS, SPAWN_FLAT_RADIUS * 2.5);
+		return HILL_HEIGHT * hills * open * awayFromSpawn;
+	}
+
+	/**
+	 * A chunk's piece of ground: a mesh to see, and a matching heightfield so things stand on it. Both come from
+	 * terrainHeight(), so neighboring chunks meet up exactly at their shared edge.
+	 * @param {number} cx chunk column
+	 * @param {number} cz chunk row
+	 * @returns {{ mesh: THREE.Mesh, collider: object }}
+	 */
+	buildTerrain(cx, cz) {
+		const n = TERRAIN_CELLS + 1;              // points per side (16 squares need 17 points)
+		const step = CHUNK_SIZE / TERRAIN_CELLS;  // distance between points
+		const x0 = cx * CHUNK_SIZE;               // the chunk's corner with the smallest x and z
+		const z0 = cz * CHUNK_SIZE;
+
+		const positions = new Float32Array(n * n * 3);
+		const normals = new Float32Array(n * n * 3);
+		const uvs = new Float32Array(n * n * 2);
+		const heights = new Float32Array(n * n); // for Rapier: column by column
+		const normal = new THREE.Vector3();
+		for (let row = 0; row < n; row++) {       // rows go along z
+			for (let col = 0; col < n; col++) {   // columns go along x
+				const x = col * step;
+				const z = row * step;
+				const y = this.terrainHeight(x0 + x, z0 + z);
+				const i = row * n + col;
+				positions.set([x, y, z], i * 3);
+				uvs.set([col / TERRAIN_CELLS, row / TERRAIN_CELLS], i * 2);
+				heights[col * n + row] = y;
+
+				// Which way is "up" for the ground here: from how steep it is along x and along z. Worked out from the
+				// height function itself (not from this chunk's triangles), so both sides of a chunk edge agree and
+				// there's no visible seam in the shading.
+				const e = step / 2;
+				const slopeX = (this.terrainHeight(x0 + x + e, z0 + z) - this.terrainHeight(x0 + x - e, z0 + z)) / (2 * e);
+				const slopeZ = (this.terrainHeight(x0 + x, z0 + z + e) - this.terrainHeight(x0 + x, z0 + z - e)) / (2 * e);
+				normal.set(-slopeX, 1, -slopeZ).normalize();
+				normals.set([normal.x, normal.y, normal.z], i * 3);
+			}
+		}
+
+		// Two triangles per square, corners counterclockwise seen from above so they face up.
+		const indices = [];
+		for (let row = 0; row < TERRAIN_CELLS; row++) {
+			for (let col = 0; col < TERRAIN_CELLS; col++) {
+				const a = row * n + col; // this corner, then the ones +z, +x, and +x+z from it
+				const b = a + n;
+				const c = a + 1;
+				const d = b + 1;
+				indices.push(a, b, c, c, b, d);
+			}
+		}
+		const geometry = new THREE.BufferGeometry();
+		geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+		geometry.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
+		geometry.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+		geometry.setIndex(indices);
+
+		const mesh = new THREE.Mesh(geometry, this.groundMaterial);
+		mesh.position.set(x0, 0, z0);
+		this.scene.add(mesh);
+
+		const center = { x: x0 + CHUNK_SIZE / 2, z: z0 + CHUNK_SIZE / 2 }; // Rapier's heightfield is centered
+		const collider = this.physics.addTerrain(heights, TERRAIN_CELLS, CHUNK_SIZE, center);
+		return { mesh, collider };
+	}
+
+	/**
+	 * Where a building's floor goes: the lowest ground under its corners and middle, so it never floats. On a slight
+	 * slope the uphill side is a bit buried instead, which looks fine.
+	 */
+	floorHeight(x, z, width, depth) {
+		const w = width / 2;
+		const d = depth / 2;
+		return Math.min(
+			this.terrainHeight(x, z),
+			this.terrainHeight(x - w, z - d), this.terrainHeight(x + w, z - d),
+			this.terrainHeight(x - w, z + d), this.terrainHeight(x + w, z + d)
+		);
+	}
+
+	/**
 	 * Build one chunk's buildings. Its random generator is seeded from the planet seed + the chunk's coords,
 	 * so a chunk always comes out the same, no matter what order chunks load in.
 	 * @param {number} cx chunk column
@@ -237,7 +328,7 @@ export class SurfaceWorld {
 		const centerDensity = this.cityDensity((cx + 0.5) * CHUNK_SIZE, (cz + 0.5) * CHUNK_SIZE);
 		const buildingCount = Math.round(centerDensity * MAX_BUILDINGS_PER_CHUNK);
 
-		const chunk = { cx, cz, buildings: [] };
+		const chunk = { cx, cz, buildings: [], terrain: this.buildTerrain(cx, cz) };
 
 		// Cap the attempts so a crowded chunk can't loop forever if spots keep getting rejected.
 		for (let attempt = 0; attempt < buildingCount * 10 && chunk.buildings.length < buildingCount; attempt++) {
@@ -278,7 +369,7 @@ export class SurfaceWorld {
 			const model = isTower
 				? createTower(width, depth, height, color, styleRng)
 				: createCottage(width, depth, height, color, styleRng);
-			model.position.set(x, 0, z); // the model's feet are already at y = 0
+			model.position.set(x, this.floorHeight(x, z, width, depth), z); // the model's feet are at its y = 0
 			this.scene.add(model);
 			const building = { model, x, z, width, depth, height };
 			model.userData.building = building; // so a raycast hit on the model can find its record (same idea as the NPC's talkZone)
@@ -294,11 +385,15 @@ export class SurfaceWorld {
 	 * @param {string} key the chunk's chunkKey()
 	 */
 	unloadChunk(key) {
-		for (const building of this.chunks.get(key).buildings) {
+		const chunk = this.chunks.get(key);
+		for (const building of chunk.buildings) {
 			this.scene.remove(building.model);
 			this.physics.removeBuilding(building);
 			disposeBuilding(building.model);
 		}
+		this.scene.remove(chunk.terrain.mesh);
+		chunk.terrain.mesh.geometry.dispose(); // not the material: every chunk shares it
+		this.physics.removeTerrain(chunk.terrain.collider);
 		this.chunks.delete(key);
 	}
 
@@ -350,13 +445,6 @@ export class SurfaceWorld {
 		this.updateBombs();
 		this.updateFlashes(dt);
 		this.updateTarget();
-
-		// Ground + grid follow the player. Snapped to whole grid squares so the lines stay put
-		// instead of sliding along with you (moving the grid by exactly one square looks like no move at all).
-		const groundX = Math.round(this.camera.position.x / GRID_SPACING) * GRID_SPACING;
-		const groundZ = Math.round(this.camera.position.z / GRID_SPACING) * GRID_SPACING;
-		this.ground.position.set(groundX, 0, groundZ);
-		this.grid.position.set(groundX, 0.01, groundZ);
 
 		// Standing inside the NPC's blue ring? (distance on the ground only, ignoring height)
 		const dx = this.camera.position.x - this.talkZoneCenter.x;
@@ -490,8 +578,9 @@ export class SurfaceWorld {
 		const box = new THREE.Box3();
 		for (const chunk of this.chunks.values()) {
 			for (const b of chunk.buildings) {
-				box.min.set(b.x - b.width / 2, 0, b.z - b.depth / 2);
-				box.max.set(b.x + b.width / 2, b.height, b.z + b.depth / 2);
+				const floor = b.model.position.y;
+				box.min.set(b.x - b.width / 2, floor, b.z - b.depth / 2);
+				box.max.set(b.x + b.width / 2, floor + b.height, b.z + b.depth / 2);
 				if (box.distanceToPoint(point) <= reach) this.shatter(b, point, BOMB_STRENGTH);
 			}
 		}
@@ -582,6 +671,7 @@ export class SurfaceWorld {
 		this.target = null;
 		this.targetPoint = null;
 		this.hud.setSeed(null); // the seed belongs to this planet, so don't leave it up after leaving
+		this.groundTexture.dispose(); // materials got disposed above, but not the textures they use
 
 		this.renderer.domElement.removeEventListener('click', this.handleClick);
 		document.removeEventListener('mousemove', this.handleMouseMove);
@@ -596,4 +686,27 @@ export class SurfaceWorld {
 		this.camera.aspect = width / height;
 		this.camera.updateProjectionMatrix();
 	}
+}
+
+/**
+ * One square of the ground's faint grid, painted on a canvas: white (the material's color shows through as is) with a
+ * slightly darker line along two edges. Repeated, the lines join up into a grid.
+ * @returns {THREE.CanvasTexture}
+ */
+function createGridTexture() {
+	const size = 128;
+	const line = 3; // pixels
+	const canvas = document.createElement('canvas');
+	canvas.width = canvas.height = size;
+	const ctx = canvas.getContext('2d');
+	ctx.fillStyle = '#ffffff';
+	ctx.fillRect(0, 0, size, size);
+	ctx.fillStyle = '#ebebeb'; // about the old grid: black lines at 15% opacity
+	ctx.fillRect(0, 0, size, line); // top edge
+	ctx.fillRect(0, 0, line, size); // left edge
+
+	const texture = new THREE.CanvasTexture(canvas);
+	texture.wrapS = texture.wrapT = THREE.RepeatWrapping; // repeat past 1 instead of smearing the edge pixels
+	texture.colorSpace = THREE.SRGBColorSpace; // canvas colors are sRGB
+	return texture;
 }

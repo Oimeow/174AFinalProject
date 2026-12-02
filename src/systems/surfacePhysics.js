@@ -31,7 +31,9 @@ export class ShardPhysics {
 
 		// The ground: a flat slab with its top at y = 0 that follows the player around (see movePlayer()), so it never
 		// runs out. Not one giant slab: at 10000 wide, rounding errors let the player sink right through it.
+		// Hills are their own colliders on top of this (addTerrain()), and are never below 0, so this is still the floor.
 		this.ground = this.world.createCollider(RAPIER.ColliderDesc.cuboid(GROUND_SIZE, 1, GROUND_SIZE).setTranslation(0, -1, 0));
+		this.groundHandles = new Set([this.ground.handle]); // the flat slab + every chunk's hills, for groundTouching()
 
 		// building -> { standing, standingBody, bodies }: which standing shard its fixed body was made from (null = the
 		// whole building, nobody hit it yet), and a body for each loose shard (Map shard -> body).
@@ -108,11 +110,32 @@ export class ShardPhysics {
 		return null;
 	}
 
-	/** Did this ball touch the ground during the last step()? */
+	/** Did this ball touch the ground (flat or a hill) during the last step()? */
 	groundTouching(body) {
 		const mine = body.collider(0).handle;
-		const ground = this.ground.handle;
-		return this.touches.some(([a, b]) => (a === mine && b === ground) || (a === ground && b === mine));
+		return this.touches.some(([a, b]) => (a === mine && this.groundHandles.has(b)) || (b === mine && this.groundHandles.has(a)));
+	}
+
+	/**
+	 * One chunk's hills: a grid of heights (a "heightfield"), centered on the chunk.
+	 * @param {Float32Array} heights (cells + 1)^2 of them, column by column: heights[col * (cells + 1) + row], where
+	 *   col goes along x and row along z
+	 * @param {number} cells squares per side
+	 * @param {number} size side length (units)
+	 * @param {{ x: number, z: number }} center the chunk's middle (world space)
+	 * @returns {RAPIER.Collider} give it to removeTerrain() when the chunk unloads
+	 */
+	addTerrain(heights, cells, size, center) {
+		const desc = RAPIER.ColliderDesc.heightfield(cells, cells, heights, { x: size, y: 1, z: size });
+		const collider = this.world.createCollider(desc.setTranslation(center.x, 0, center.z));
+		this.groundHandles.add(collider.handle);
+		return collider;
+	}
+
+	/** Take a chunk's hills out (its chunk unloaded). */
+	removeTerrain(collider) {
+		this.groundHandles.delete(collider.handle);
+		this.world.removeCollider(collider, true);
 	}
 
 	/** Take a body (and its colliders) out of the world. */

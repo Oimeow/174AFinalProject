@@ -28,6 +28,13 @@ export const CITY_NOISE_SCALE = 250;     // units per noise "blob", bigger = big
 export const CITY_EMPTY_BELOW = -0.3;    // noise (-1..1) below this -> no buildings at all
 export const CITY_FULL_ABOVE = 0.6;      // noise above this -> full downtown
 
+// terrain (hills out in the open, flat in town so buildings sit level)
+export const HILL_HEIGHT = 8;            // tallest hills (units)
+export const HILL_SCALE = 60;            // about how wide one hill is (units)
+export const HILLS_FULL_BELOW = -0.65;   // city noise (same -1..1 as CITY_EMPTY_BELOW) below this -> full-height hills
+export const HILLS_GONE_ABOVE = -0.5;    // ...above this -> flat. Well before the first buildings, so none end up on a slope
+export const TERRAIN_CELLS = 16;         // squares per chunk side in the ground mesh (32 / 16 = 2 units each)
+
 // building generation
 export const MAX_BUILDINGS_PER_CHUNK = 8; // downtown; outskirts get fewer, open land gets 0
 export const BUILDING_GAP = 2;           // at least this much space between buildings (room to walk, and doors don't get blocked)
