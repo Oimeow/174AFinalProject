@@ -22,6 +22,13 @@ const MAX_PITCH = Math.PI / 2 - 0.01; // slightly less than straight up/down so 
 const SPAWN_CLEAR_RADIUS = 8; // no buildings this close to the center, so you never spawn inside one (also covers the NPC)
 const SPAWN_DROP = 0.05; // you start this far above the ground and drop onto it (see enter())
 const THROW_FROM = 0.8; // bombs start this far in front of your eyes: outside your own body (0.4 wide each way)
+// Explosions (visual only)
+const FLASH_TIME = 0.35;       // seconds a fireball takes to grow and fade out
+const FLASH_SIZE = 2.5;        // how big (radius) it gets
+const FLASH_COLOR = 0xffaa44;  // orange
+const FLASH_LIGHT = 400;       // brightness of the light it gives off at the start
+const FLASH_LIGHT_RANGE = 30;  // and how far that light reaches
+const BLINK_RATE = 4;          // bomb light blinks per second
 const NPC_POSITION = new THREE.Vector3(5, 0, -5); // in front of spawn, off to the right
 const GRID_SPACING = 2; // visual only distance between the ground grid lines
 const GROUND_SIZE = (2 * VIEW_DISTANCE + 1) * CHUNK_SIZE; // covers every loaded chunk (5 chunks across = 160 units)
@@ -111,6 +118,12 @@ export class SurfaceWorld {
 		sun.position.set(30, 50, 20); // TODO: replace with relative position to star globally
 
 		this.scene.add(hemiLight, sun);
+
+		// Explosion light: always in the scene, just off (intensity 0) until something blows up. Adding and removing
+		// lights instead would make every material rebuild its shader, which stutters.
+		this.flashLight = new THREE.PointLight(FLASH_COLOR, 0, FLASH_LIGHT_RANGE);
+		this.scene.add(this.flashLight);
+		this.flashes = []; // explosion fireballs still fading: { mesh, age }
 
 		// The ground isn't infinite, it just follows the player around (see update()).
 		this.ground = new THREE.Mesh(
@@ -333,7 +346,9 @@ export class SurfaceWorld {
 
 		this.updateChunks();
 		this.physics.step(dt);
+		this.time = (this.time ?? 0) + dt; // seconds on this planet, for blinking
 		this.updateBombs();
+		this.updateFlashes(dt);
 		this.updateTarget();
 
 		// Ground + grid follow the player. Snapped to whole grid squares so the lines stay put
@@ -412,8 +427,44 @@ export class SurfaceWorld {
 			}
 			const p = bomb.body.translation();
 			bomb.mesh.position.set(p.x, p.y, p.z);
+			const on = Math.sin(this.time * BLINK_RATE * 2 * Math.PI) > 0; // on half the time
+			bomb.mesh.material.emissive.setHex(on ? 0xff2200 : 0x000000); // red light on the bomb
 			return true;
 		});
+	}
+
+	/** A fireball (and a burst of light) where something blew up. */
+	addFlash(point) {
+		const mesh = new THREE.Mesh(
+			new THREE.SphereGeometry(1, 16, 12),
+			// Basic = not lit by anything, it's the light. No fog, so it stays bright from far away.
+			new THREE.MeshBasicMaterial({ color: FLASH_COLOR, transparent: true, depthWrite: false, fog: false })
+		);
+		mesh.position.copy(point);
+		this.scene.add(mesh);
+		this.flashes.push({ mesh, age: 0 });
+		this.flashLight.position.copy(point);
+	}
+
+	/** Grow and fade the fireballs, dim the light, and remove fireballs that are done. */
+	updateFlashes(dt) {
+		let brightest = 0;
+		this.flashes = this.flashes.filter((flash) => {
+			flash.age += dt;
+			const t = flash.age / FLASH_TIME; // 0 at the bang, 1 when it's gone
+			if (t >= 1) {
+				this.scene.remove(flash.mesh);
+				flash.mesh.geometry.dispose();
+				flash.mesh.material.dispose();
+				return false;
+			}
+			const grow = 1 - (1 - t) ** 3; // fast at first, then slows down
+			flash.mesh.scale.setScalar(0.3 + (FLASH_SIZE - 0.3) * grow);
+			flash.mesh.material.opacity = 1 - t;
+			brightest = Math.max(brightest, (1 - t) ** 2);
+			return true;
+		});
+		this.flashLight.intensity = FLASH_LIGHT * brightest;
 	}
 
 	/**
@@ -428,6 +479,7 @@ export class SurfaceWorld {
 		bomb.mesh.geometry.dispose();
 		bomb.mesh.material.dispose();
 		this.physics.removeBody(bomb.body); // before shatter(), so new shards don't start out stuck on it
+		this.addFlash(point);
 		if (building) {
 			this.shatter(building, point, BOMB_STRENGTH);
 			return;
@@ -525,6 +577,7 @@ export class SurfaceWorld {
 		this.physics.free();
 		this.physics = null;
 		this.bombs = []; // their meshes went with the scene, their bodies with the physics
+		this.flashes = [];
 		this.currentChunk = null;
 		this.target = null;
 		this.targetPoint = null;
