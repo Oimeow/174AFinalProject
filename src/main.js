@@ -94,6 +94,7 @@ function animate() {
 		window.localStorage.clear();
 		window.navigation.reload();
 		
+		window.open("https://en.wikipedia.org/wiki/Icarus#:~:text=Icarus%20ignored%20Daedalus%27%20instructions%20not%20to%20fly%20too%20close%20to%20the%20Sun%2C%20causing%20the%20beeswax%20in%20his%20wings%20to%20melt%2E%20Icarus%20fell%20from%20the%20sky%2C%20plunged%20into%20the%20sea%2C%20and%20drowned%2E");
 	}
 	// don't influence view otherwise
 	else {
