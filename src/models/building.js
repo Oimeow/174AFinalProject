@@ -206,10 +206,11 @@ export function getSolids(building) {
 }
 
 /**
- * Swap a building's parts for one mesh per shard. Looks the same as before, but now every shard can move by itself.
+ * Swap a building's parts for one mesh per shard, so every shard can move by itself.
  * After another hit only the shards that changed get rebuilt.
  * @param {THREE.Group} building from createCottage() or createTower()
- * @param {{ pieces: object[], model?: THREE.Mesh }[]} shards from breakShards(), each one gets its mesh saved as shard.model
+ * @param {{ pieces: object[], model?: THREE.Mesh }[]} shards from breakShards(). Each one gets: model (its mesh),
+ *   center (where its middle was when it was made) and bottom (how far its lowest corner is from the middle, negative)
  */
 export function showShards(building, shards) {
 	const keep = new Set(shards.map((shard) => shard.model));
@@ -220,18 +221,19 @@ export function showShards(building, shards) {
 
 	for (const shard of shards) {
 		if (shard.model) continue; // didn't change
-		shard.model = createShardMesh(shard.pieces);
+		const bounds = boundsOf(shard.pieces);
+		shard.center = bounds.getCenter(new THREE.Vector3());
+		shard.bottom = bounds.min.y - shard.center.y;
+		shard.model = createShardMesh(shard.pieces, shard.center);
 		building.add(shard.model);
 	}
 }
 
 /**
  * One mesh out of a shard's pieces, using the materials of the parts they broke off of.
- * Its position is the middle of the shard (not the building's feet), so it can spin around its own middle.
+ * Its position is center, the middle of the shard (not the building's feet), so it can spin around its own middle.
  */
-function createShardMesh(pieces) {
-	const center = boundsOf(pieces).getCenter(new THREE.Vector3());
-
+function createShardMesh(pieces, center) {
 	// Sort the faces by material, so each material is drawn once per shard.
 	const facesByMaterial = new Map();
 	for (const piece of pieces) {
@@ -253,6 +255,8 @@ function createShardMesh(pieces) {
 	geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
 	geometry.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
 	geometry.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+
+	geometry.computeBoundingSphere(); // breakShards() uses it
 
 	const mesh = new THREE.Mesh(geometry, materials);
 	mesh.position.copy(center);
@@ -300,48 +304,7 @@ function materialsOf(mesh) {
 }
 
 /**
- * Draw the broken shards' edges on a building as dark crack lines, replacing the ones from an earlier hit.
- * @param {THREE.Group} building from createCottage() or createTower()
- * @param {{ broken: boolean, pieces: { faces: THREE.Vector3[][] }[] }[]} shards from breakShards(), in the building's own space
- */
-export function showCracks(building, shards) {
-	const old = building.userData.cracks;
-	if (old) {
-		building.remove(old);
-		old.geometry.dispose();
-		old.material.dispose();
-	}
-
-	// LineSegments draws a separate line for every pair of points: [a, b, c, d] -> a-b and c-d.
-	const points = [];
-	for (const piece of shards.filter((shard) => shard.broken).flatMap((shard) => shard.pieces)) { // all the broken pieces in one list
-		for (const face of piece.faces) {
-			for (let i = 0; i < face.length; i++) points.push(face[i], face[(i + 1) % face.length]); // each edge of the loop
-		}
-	}
-	const cracks = new THREE.LineSegments(
-		new THREE.BufferGeometry().setFromPoints(points),
-		new THREE.LineBasicMaterial({ color: 0x222222 })
-	);
-	cracks.raycast = () => {}; // crosshair ignores the lines (it counts as hitting a line from up to 1 unit away, so aim would be off)
-	building.add(cracks);
-	building.userData.cracks = cracks;
-
-	// The cracks on the outside lie exactly on the wall surface, so walls and lines would flicker (z-fighting).
-	// polygonOffset nudges the building's faces a hair away from the camera in the depth test, so lines on the
-	// surface win. Lines inside the building stay hidden behind the walls.
-	building.traverse((obj) => {
-		if (!obj.isMesh) return;
-		for (const material of materialsOf(obj)) {
-			material.polygonOffset = true;
-			material.polygonOffsetFactor = 1;
-			material.polygonOffsetUnits = 1;
-		}
-	});
-}
-
-/**
- * Free a building's GPU memory: materials, plus any geometry that's its own (cottage walls, roof, crack lines).
+ * Free a building's GPU memory: materials, plus any geometry that's its own (cottage walls, roof, shards).
  * The box geometry and textures are shared by every building, so they stay (material.dispose() leaves textures alone).
  * @param {THREE.Group} building from createCottage() or createTower()
  */

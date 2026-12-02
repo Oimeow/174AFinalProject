@@ -11,8 +11,9 @@ import {
 import { boundsOf, breakShards, pickShardSeeds, pickShellSeeds } from '../systems/fracture.js';
 import { SimplexNoise } from 'three/examples/jsm/math/SimplexNoise.js';
 import { createRandom, chunkSeed } from '../systems/random.js';
+import { updateFalling } from '../systems/surfacePhysics.js';
 import { createNpc, TALK_RADIUS } from '../models/npc.js';
-import { createCottage, createTower, disposeBuilding, getSolids, setBuildingHighlight, showCracks, showShards } from '../models/building.js';
+import { createCottage, createTower, disposeBuilding, getSolids, setBuildingHighlight, showShards } from '../models/building.js';
 
 const Y_AXIS = new THREE.Vector3(0, 1, 0);
 const MAX_PITCH = Math.PI / 2 - 0.01; // slightly less than straight up/down so the view can't flip over
@@ -41,6 +42,7 @@ const DEFAULT_PARAMS = {
 		0x72879c, // blue steel
 		0xb3b8bc, // aluminum
 	],
+	gravity: 9.8, // units/s^2
 	seed: 1, // same seed -> same building layout
 	name: 'PLANET', // shown in the HUD
 };
@@ -68,6 +70,7 @@ export class SurfaceWorld {
 		// separately from the model so game logic (chunks, collision, destruction) doesn't have to recompute objects.
 		this.chunks = new Map();
 		this.currentChunk = null; // key of the chunk the player is standing in
+		this.falling = []; // shards in the air right now, from any building
 
 		// Aiming: a ray shot from the camera through the crosshair. far = ignore anything past TARGET_RANGE.
 		this.raycaster = new THREE.Raycaster();
@@ -290,6 +293,7 @@ export class SurfaceWorld {
 		}
 
 		this.updateChunks();
+		this.falling = updateFalling(this.falling, this.planet.gravity, dt);
 		this.updateTarget();
 
 		// Ground + grid follow the player. Snapped to whole grid squares so the lines stay put
@@ -342,8 +346,8 @@ export class SurfaceWorld {
 	};
 
 	/**
-	 * Break a building into shards around the spot that got hit, can be done again and again. For now the shards stay in place
-	 * with crack lines between them; they're saved on the record so a physics step can make them fall later.
+	 * Break a building into shards around the spot that got hit, can be done again and again. The broken
+	 * shards fall, what's left keeps standing.
 	 * @param {object} building record from this.chunks
 	 * @param {THREE.Vector3} worldPoint where the crosshair ray hit it
 	 * @param {number} strength how hard the hit is, 0..1. Stronger -> breaks farther, into more shards
@@ -371,7 +375,12 @@ export class SurfaceWorld {
 		const seeds = pickShardSeeds(building.bounds.min, building.bounds.max, impact, shardCount, reach);
 		building.shards = breakShards(building.shards, impact, reach, seeds, pickShellSeeds(impact, reach));
 		showShards(building.model, building.shards);
-		showCracks(building.model, building.shards);
+
+		for (const shard of building.shards) {
+			if (!shard.broken || shard.velocity) continue; // still standing, or already fell/falling from an earlier hit
+			shard.velocity = new THREE.Vector3();
+			this.falling.push(shard);
+		}
 	}
 
 	handleMouseMove = (event) => {
@@ -416,6 +425,7 @@ export class SurfaceWorld {
 
 		this.scene.clear(); // remove everything from the scene so enter() starts fresh
 		this.chunks.clear(); // meshes gone now, so drop records of them too
+		this.falling = [];
 		this.currentChunk = null;
 		this.target = null;
 		this.targetPoint = null;

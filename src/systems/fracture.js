@@ -75,7 +75,16 @@ export function breakShards(shards, impact, reach, seeds, shell) {
 	const looseCount = shards.filter((shard) => shard.broken).length;
 	let splitsLeft = MAX_LOOSE - looseCount; // how many more shards splitting loose ones can add
 	for (const shard of shards) {
-		const { broken, pieces } = shard;
+		const { broken } = shard;
+		if (broken && shard.model) {
+			// Quick check with the ball around it, so far away shards cost almost nothing.
+			const ball = shard.model.geometry.boundingSphere.clone().applyMatrix4(shard.model.matrix);
+			if (ball.distanceToPoint(impact) > reach) {
+				result.push(shard);
+				continue;
+			}
+		}
+		const pieces = broken ? movedPieces(shard) : shard.pieces;
 		const inReach = pieces.filter((piece) => boundsOf([piece]).distanceToPoint(impact) <= reach);
 
 		if (inReach.length === 0) {
@@ -114,6 +123,22 @@ export function breakShards(shards, impact, reach, seeds, shell) {
 		if (standing.length > 0) result.push({ broken: false, pieces: standing });
 	}
 	return result;
+}
+
+/** A loose shard's pieces where they are now. shard.pieces stays where they were when the shard was made, only its mesh moves. */
+function movedPieces(shard) {
+	// Move the middle to the origin, then do what the mesh did: turn around it and go to where it is now.
+	const toNow = shard.model.matrix.clone().multiply(
+		new THREE.Matrix4().makeTranslation(-shard.center.x, -shard.center.y, -shard.center.z)
+	);
+	return shard.pieces.map(({ mesh, faces }) => ({
+		mesh,
+		faces: faces.map((face) => face.map((point) => {
+			const moved = point.clone().applyMatrix4(toNow);
+			moved.uv = point.uv; // clone() doesn't copy it
+			return moved;
+		})),
+	}));
 }
 
 /** What one seed owns of every piece. mesh is carried over, so a shard knows which part it broke off of. */
