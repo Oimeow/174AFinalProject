@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
-import { boundsOf, faceNormal, hollowOut } from '../systems/fracture.js';
+import { boundsOf, carve, faceNormal, hollowOut } from '../systems/fracture.js';
 import { createRandom } from '../systems/random.js';
 
 const Y_AXIS = new THREE.Vector3(0, 1, 0);
@@ -81,10 +81,17 @@ export function createCottage(width, depth, height, color, styleRng) {
 	cottage.add(base);
 
 	const beamMaterial = new THREE.MeshPhongMaterial({ ...WOOD, color: BEAM_COLOR });
-	cottage.add(new THREE.Mesh(createCornerBeams(width, depth, height), beamMaterial));
+	const beams = new THREE.Mesh(createCornerBeams(width, depth, height), beamMaterial);
+	cottage.add(beams);
 
 	const side = Math.floor(styleRng() * 4); // 0..3, see createDoor()
-	cottage.add(...createDoor(width, depth, side, beamMaterial));
+	const [frame, door, knob] = createDoor(width, depth, side, beamMaterial);
+	cottage.add(frame, door, knob);
+	// The door and frame are half inside the wall (and the base), so carve them out of those. The door is also in the frame.
+	// The beams are mostly inside the walls too, so the walls stop at the beams.
+	walls.userData.cutouts = [beams, frame, door];
+	base.userData.cutouts = [frame, door];
+	frame.userData.cutouts = [door];
 
 	// The ridge runs along the longer side. Everything below is built with the ridge along z, then turned if it should be x.
 	const ridgeAlongX = width > depth;
@@ -100,6 +107,7 @@ export function createCottage(width, depth, height, color, styleRng) {
 	cottage.add(gables);
 
 	// Two tilted slabs, leaning on each other at the ridge.
+	const slabs = [];
 	const angle = Math.atan(ROOF_PITCH);
 	const slope = span / 2 / Math.cos(angle) + ROOF_OVERHANG; // ridge to wall along the slope, plus the bit sticking out
 	for (const flip of [0, Math.PI]) { // second slab = the first one spun half way around
@@ -108,13 +116,19 @@ export function createCottage(width, depth, height, color, styleRng) {
 		geometry.rotateZ(-angle);                             // ...so it tilts around that edge...
 		geometry.translate(0, ridgeHeight, 0);                // ...and that edge ends up on the ridge
 		geometry.rotateY(flip + turn);
-		cottage.add(new THREE.Mesh(geometry, roofMaterial));
+		slabs.push(new THREE.Mesh(geometry, roofMaterial));
 	}
+	cottage.add(...slabs);
 
 	const ridge = part(roofMaterial, RIDGE_SIZE, RIDGE_SIZE, length + 2 * ROOF_OVERHANG + 0.1); // 0.1 longer, so the ends don't flicker with the slabs'
 	ridge.position.y = ridgeHeight + RIDGE_SIZE / 4;
 	ridge.rotation.y = turn;
 	cottage.add(ridge);
+
+	// The ridge sinks into the slabs and the tops of the gables, and the beam tops poke a tiny bit into the slabs.
+	for (const slab of slabs) slab.userData.cutouts = [ridge];
+	gables.userData.cutouts = [ridge];
+	beams.userData.cutouts = slabs;
 
 	return cottage;
 }
@@ -180,40 +194,49 @@ export function setBuildingHighlight(building, on) {
 /**
  * The building as a list of convex solids, in its own space, so it can be cut up. Boxes, the gables, and thin panels
  * for the parts that are hollow (userData.hollow = how thick).
+ * Parts built into another part (a door in a wall) get carved out of it (userData.cutouts = those parts), so no two
+ * solids overlap. Overlapping solids would end up inside each other once they break, and physics shoves them apart hard.
  * A solid is a list of faces, a face is a loop of corners, counterclockwise seen from outside.
  * @param {THREE.Group} building from createCottage() or createTower()
  * @returns {{ mesh: THREE.Mesh, faces: THREE.Vector3[][] }[]} mesh = the part the solid belongs to
  */
 export function getSolids(building) {
+	// First every part's plain solids, then make them hollow and carve, since carving needs the other parts' solids.
+	const meshes = building.children.filter((child) => child.isMesh);
+	const plain = new Map(meshes.map((mesh) => [mesh, solidsOf(mesh)]));
+
 	const solids = [];
-	const addSolid = (mesh, faces) => {
-		const { hollow } = mesh.userData;
-		const parts = hollow ? hollowOut(faces, hollow) : [faces];
-		for (const partFaces of parts) solids.push({ mesh, faces: partFaces });
-	};
-
-	for (const mesh of building.children) {
-		if (!mesh.isMesh) continue;
-		mesh.updateMatrix(); // the part's position/rotation/scale inside the building
-		const { position, uv } = mesh.geometry.attributes;
-		const toFaces = (loops, hasTexture) => loops.map((loop) => loop.map((i) => {
-			const point = new THREE.Vector3().fromBufferAttribute(position, i).applyMatrix4(mesh.matrix);
-			if (hasTexture) point.uv = new THREE.Vector2().fromBufferAttribute(uv, i); // so shards keep the same bit of texture
-			return point;
-		}));
-
-		// Gables list their own faces. Everything else is made of boxes: 4 corners per face, 6 faces per box.
-		const { faces, hiddenFaces } = mesh.geometry.userData;
-		if (faces) {
-			addSolid(mesh, [...toFaces(faces, true), ...toFaces(hiddenFaces, false)]);
-			continue;
+	for (const mesh of meshes) {
+		const { hollow, cutouts = [] } = mesh.userData;
+		let parts = hollow ? plain.get(mesh).flatMap((faces) => hollowOut(faces, hollow)) : plain.get(mesh);
+		for (const cutter of cutouts.flatMap((other) => plain.get(other))) {
+			parts = parts.flatMap((faces) => carve(faces, cutter));
 		}
-		for (let box = 0; box < position.count; box += 24) { // corner beams are 4 boxes in one geometry
-			const loops = [];
-			// BoxGeometry's corners go in a Z shape (top left, top right, bottom left, bottom right), 0-2-3-1 walks around it.
-			for (let i = box; i < box + 24; i += 4) loops.push([i, i + 2, i + 3, i + 1]);
-			addSolid(mesh, toFaces(loops, true));
-		}
+		for (const faces of parts) solids.push({ mesh, faces });
+	}
+	return solids;
+}
+
+/** One part's convex solids in the building's space, before making it hollow or carving anything out. */
+function solidsOf(mesh) {
+	mesh.updateMatrix(); // the part's position/rotation/scale inside the building
+	const { position, uv } = mesh.geometry.attributes;
+	const toFaces = (loops, hasTexture) => loops.map((loop) => loop.map((i) => {
+		const point = new THREE.Vector3().fromBufferAttribute(position, i).applyMatrix4(mesh.matrix);
+		if (hasTexture) point.uv = new THREE.Vector2().fromBufferAttribute(uv, i); // so shards keep the same bit of texture
+		return point;
+	}));
+
+	// Gables list their own faces. Everything else is made of boxes: 4 corners per face, 6 faces per box.
+	const { faces, hiddenFaces } = mesh.geometry.userData;
+	if (faces) return [[...toFaces(faces, true), ...toFaces(hiddenFaces, false)]];
+
+	const solids = [];
+	for (let box = 0; box < position.count; box += 24) { // corner beams are 4 boxes in one geometry
+		const loops = [];
+		// BoxGeometry's corners go in a Z shape (top left, top right, bottom left, bottom right), 0-2-3-1 walks around it.
+		for (let i = box; i < box + 24; i += 4) loops.push([i, i + 2, i + 3, i + 1]);
+		solids.push(toFaces(loops, true));
 	}
 	return solids;
 }
@@ -426,7 +449,7 @@ function createDoor(width, depth, side, frameMaterial) {
 	return [
 		place(frame, 0, (DOOR_HEIGHT + FRAME_SIZE) / 2, wall),
 		place(door, 0, DOOR_HEIGHT / 2, wall),
-		place(knob, DOOR_WIDTH / 2 - 0.15, DOOR_HEIGHT * 0.45, wall + DOOR_OUTSET + 0.03), // near the right edge, a bit below the middle
+		place(knob, DOOR_WIDTH / 2 - 0.15, DOOR_HEIGHT * 0.45, wall + DOOR_OUTSET + 0.05), // on the door, near the right edge, a bit below the middle
 	];
 }
 

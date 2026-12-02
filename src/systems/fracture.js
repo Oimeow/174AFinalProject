@@ -34,6 +34,32 @@ export function hollowOut(faces, thickness) {
 }
 
 /**
+ * Carve one convex solid out of another, like a door out of a wall. What's left usually isn't convex anymore, so it
+ * comes back as convex pieces: for every face of the cutter, slice off what's outside it, then carry on with the rest
+ * (same trick as hollowOut()). What's left at the end is inside the cutter, so it goes away.
+ * @param {THREE.Vector3[][]} faces convex solid
+ * @param {THREE.Vector3[][]} cutter convex solid to carve out of it
+ * @returns {THREE.Vector3[][][]} the pieces left over (just the solid itself if the cutter doesn't reach into it)
+ */
+export function carve(faces, cutter) {
+	const overlap = boundsOf([{ faces }]).intersect(boundsOf([{ faces: cutter }])).getSize(new THREE.Vector3());
+	if (Math.min(overlap.x, overlap.y, overlap.z) < 1e-6) return [faces]; // boxes apart or only touching: can't overlap
+
+	const pieces = [];
+	let rest = faces;
+	for (const side of cutter) {
+		const normal = faceNormal(side);
+		if (normal.lengthSq() === 0) continue; // sliver face, no direction
+		const offset = normal.dot(side[0]); // the cutter's side: normal·p = offset, outside is normal·p > offset
+		const outside = clipConvex(rest, normal.clone().negate(), -offset);
+		if (outside.length > 0 && volumeOf(outside) > 1e-9) pieces.push(outside); // skip flat leftovers
+		rest = clipConvex(rest, normal, offset);
+		if (rest.length === 0) break; // nothing left to carve
+	}
+	return pieces;
+}
+
+/**
  * Everything a hit can break: the pieces within reach, where they are now.
  * @param {object[]} shards
  * @param {THREE.Vector3} impact
