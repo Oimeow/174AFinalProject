@@ -108,6 +108,13 @@ export class ShardPhysics {
 		return null;
 	}
 
+	/** Did this ball touch the ground during the last step()? */
+	groundTouching(body) {
+		const mine = body.collider(0).handle;
+		const ground = this.ground.handle;
+		return this.touches.some(([a, b]) => (a === mine && b === ground) || (a === ground && b === mine));
+	}
+
 	/** Take a body (and its colliders) out of the world. */
 	removeBody(body) {
 		this.world.removeRigidBody(body);

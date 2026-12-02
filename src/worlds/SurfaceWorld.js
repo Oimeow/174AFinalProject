@@ -400,14 +400,14 @@ export class SurfaceWorld {
 		this.bombs.push({ mesh, body });
 	}
 
-	/** Blow up the bombs that hit a building since last frame, and move the rest's meshes to where their bodies are. */
+	/** Blow up the bombs that hit a building or the ground since last frame, move the rest's meshes to their bodies. */
 	updateBombs() {
-		// Find every bomb's building first: an explosion rebuilds that building's physics, which could mess up the
+		// Find what every bomb hit first: an explosion rebuilds that building's physics, which could mess up the
 		// lookup for a second bomb that hit it in the same frame.
-		const hits = this.bombs.map((bomb) => this.physics.buildingTouching(bomb.body));
+		const hits = this.bombs.map((bomb) => this.physics.buildingTouching(bomb.body) ?? this.physics.groundTouching(bomb.body));
 		this.bombs = this.bombs.filter((bomb, i) => {
 			if (hits[i]) {
-				this.explode(bomb, hits[i]);
+				this.explode(bomb, hits[i] === true ? null : hits[i]); // true = the ground
 				return false; // gone
 			}
 			const p = bomb.body.translation();
@@ -416,14 +416,33 @@ export class SurfaceWorld {
 		});
 	}
 
-	/** The bomb is gone, and the building breaks right where it was. */
+	/**
+	 * The bomb is gone, and things break right where it was.
+	 * @param {object} bomb
+	 * @param {object|null} building the one it hit, or null if it hit the ground: then every building in reach breaks
+	 */
 	explode(bomb, building) {
 		const p = bomb.body.translation();
+		const point = new THREE.Vector3(p.x, p.y, p.z);
 		this.scene.remove(bomb.mesh);
 		bomb.mesh.geometry.dispose();
 		bomb.mesh.material.dispose();
 		this.physics.removeBody(bomb.body); // before shatter(), so new shards don't start out stuck on it
-		this.shatter(building, new THREE.Vector3(p.x, p.y, p.z), BOMB_STRENGTH);
+		if (building) {
+			this.shatter(building, point, BOMB_STRENGTH);
+			return;
+		}
+
+		// Hit the ground: anything whose box is within the blast's reach breaks (same reach shatter() uses).
+		const reach = THREE.MathUtils.lerp(MIN_REACH, MAX_REACH, THREE.MathUtils.clamp(BOMB_STRENGTH, 0, 1));
+		const box = new THREE.Box3();
+		for (const chunk of this.chunks.values()) {
+			for (const b of chunk.buildings) {
+				box.min.set(b.x - b.width / 2, 0, b.z - b.depth / 2);
+				box.max.set(b.x + b.width / 2, b.height, b.z + b.depth / 2);
+				if (box.distanceToPoint(point) <= reach) this.shatter(b, point, BOMB_STRENGTH);
+			}
+		}
 	}
 
 	/**
