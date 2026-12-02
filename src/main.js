@@ -57,7 +57,9 @@ function start() {
 	ship.obj.position.set(20,0,100);
 	space = SPACE.randomGenerateSpace(8);
 
-	helper.restoreSpaceState(space, camera);	// save state management
+
+	helper.restoreSpaceState(space, ship);	// save state management
+
 	scene.add(space.objs);
 	scene.add(ship.obj);
 }
@@ -79,9 +81,9 @@ function animate() {
 	ship.updateCamera(camera, dt);
 
 	// transition to surface if colliding with a planet
-	let collidingPlanetsList = helper.listCollidingPlanets(cameraSphere, space.planets);
+	let collidingPlanetsList = helper.listCollidingPlanets(ship.mesh, space.planets);
 	if (collidingPlanetsList.length > 0) {
-		helper.transitionToSurface(space, camera, cameraSphere, dt);
+		helper.transitionToSurface(space, ship, cameraSphere, dt);
 	}
 	else {
 		cameraSphere.material.opacity = 0.0;	

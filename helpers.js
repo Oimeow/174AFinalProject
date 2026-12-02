@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { Star, Planet } from './src/spaceObjects';
+import { Ship } from './src/ship';
 
 /**
  * Generate a homogeneous translation matrix
@@ -195,9 +196,9 @@ export function listCollidingPlanets(cameraSphere, planetsList) {
  * Save the state of the current space and the player's current position. This will be restored later.
  * 
  * @param {THREE.Scene} space the THREE.Scene object containing stars and planets, as returned by space.randomGenerateSpace()
- * @param {THREE.Camera} camera the camera
+ * @param {Ship} ship the ship
  */
-export function saveSpaceState(space, camera) {
+export function saveSpaceState(space, ship) {
 	window.localStorage.setItem("star", JSON.stringify({
 		"radius": space.star.radius,
 		"color" : space.star.mesh.material.color,
@@ -213,22 +214,20 @@ export function saveSpaceState(space, camera) {
 				"orbitRadius": planet.orbitRadius,
 				"omega": planet.omega,
 				"angle": planet.angle,
-				"position": planet.obj.position
+				"position": planet.obj.position, 
+				"mass" : planet.mass
 			});
 		
 	}
 	window.localStorage.setItem("planets", JSON.stringify(savedPlanets));
 
-	let dir = new THREE.Vector3();
-	camera.getWorldDirection(dir);
-	window.localStorage.setItem("cameraPos", 
-		JSON.stringify(
-		{	"x": camera.position.x,
-			"y": camera.position.y,
-			"z": camera.position.z,
+	let dir = ship.getForward();
+	window.localStorage.setItem("shipPos", JSON.stringify(
+		{	"x": ship.obj.position.x,
+			"y": ship.obj.position.y,
+			"z": ship.obj.position.z,
 			"dir": dir
-		})
-	)
+		}))
 }
 
 /**
@@ -237,17 +236,17 @@ export function saveSpaceState(space, camera) {
  * This can be safely called without checking conditions.
  * 
  * @param {THREE.Scene} space the THREE.Scene object containing stars and planets, as returned by space.randomGenerateSpace()
- * @param {THREE.Camera} camera the camera
+ * @param {Ship} ship the ship
  */
-export function restoreSpaceState(space, camera) {
+export function restoreSpaceState(space, ship) {
 
 	// parse from localStorage
 	let savedPlanets = JSON.parse(window.localStorage.getItem("planets"));
 	let savedStar = JSON.parse(window.localStorage.getItem("star"));
-	let savedCameraPos = JSON.parse(window.localStorage.getItem("cameraPos"));
+	let savedShipPos = JSON.parse(window.localStorage.getItem("shipPos"));
 	
 	// if something doesn't check out, stop work
-	if (!(savedPlanets && savedCameraPos)) {
+	if (!(savedPlanets && savedShipPos)) {
 		console.log("restoreSpaceState: conditions not met for restoration");
 		return;
 	}
@@ -260,7 +259,8 @@ export function restoreSpaceState(space, camera) {
 				color: new THREE.Color().setHex(savedPlanets[i].color),
 				orbitRadius: Number(savedPlanets[i].orbitRadius),
 				omega: Number(savedPlanets[i].omega),
-				initialAngle: Number(savedPlanets[i].angle)
+				initialAngle: Number(savedPlanets[i].angle),
+				mass: Number(savedPlanets[i].mass)
 			});
 			
 		rehydratedPlanet.updatePosition();
@@ -290,15 +290,14 @@ export function restoreSpaceState(space, camera) {
         }
 	}
 
-	// restore camera position
-	camera.position.x = savedCameraPos["x"];
-	camera.position.y = savedCameraPos["y"];
-	camera.position.z = savedCameraPos["z"];
-	camera.lookAt(	savedCameraPos["x"] + savedCameraPos["dir"]["x"], 
-					savedCameraPos["y"] + savedCameraPos["dir"]["y"], 
-					savedCameraPos["z"] + savedCameraPos["dir"]["z"])
 
-	window.localStorage.removeItem("cameraPos");
+	// restore ship position
+	ship.obj.position.set(savedShipPos["x"], savedShipPos["y"], savedShipPos["z"]);
+	ship.obj.lookAt(savedShipPos["x"] + savedShipPos["dir"]["x"], 
+					savedShipPos["y"] + savedShipPos["dir"]["y"], 
+					savedShipPos["z"] + savedShipPos["dir"]["z"])
+
+	window.localStorage.removeItem("shipPos");
 	window.localStorage.removeItem("star");
 	window.localStorage.removeItem("planets");
 	console.log("restoreSpaceState: localStorage cleared");
@@ -315,19 +314,19 @@ export function restoreSpaceState(space, camera) {
  * expected conditions
  * 
  * @param {THREE.Scene} space the THREE.Scene object containing stars and planets, as returned by space.randomGenerateSpace()
- * @param {THREE.Camera} camera the camera
+ * @param {SHIP} ship the ship
  * @param {THREE.Mesh} cameraSphere the camera sphere mesh
  * @param {number} dt delta time in seconds
  * @param {number} fadeTime the amount of time, in seconds, that the fade takes; default to 2.0 seconds
  * @param {string} targetPage the page to change to; defaults to ./surface.html
  */
-export function transitionToSurface(space, camera, cameraSphere, dt, fadeTime = 2.0, targetPage = './surface.html') {
+export function transitionToSurface(space, ship, cameraSphere, dt, fadeTime = 2.0, targetPage = './surface.html') {
 	if (cameraSphere.material.opacity < 1.0) {
 		cameraSphere.material.opacity += dt / fadeTime;
 	}
 
-	else if (!window.localStorage.getItem("cameraPos")) { // if we don't have a stored save, save and navigate
-		saveSpaceState(space, camera);
+	else if (!window.localStorage.getItem("shipPos")) { // if we don't have a stored save, save and navigate
+		saveSpaceState(space, ship);
 		navigation.navigate(targetPage);	// we can't do speculation rules for non-chromium browsers
 	}
 }
