@@ -7,12 +7,15 @@
 
 // movement
 export const EYE_HEIGHT = 1.85;          // eyes sit just below the top of the head
+export const PLAYER_HEIGHT = 2;          // the player's body, for bumping into things (feet to top of head)
+export const PLAYER_RADIUS = 0.4;        // ...and how wide it is: 0.8 across
+export const STEP_HEIGHT = 0.4;          // things lower than this (a building's base, small rubble) you just walk up onto
 export const WALK_SPEED = 5;             // units/s (~2.5 body lengths per second ? )
 export const SPRINT_SPEED = 15;          // units/s while holding shift
 export const FOV = 75;                   // camera's field of view, degrees (top to bottom)
 export const SPRINT_FOV = 100;            // ...while sprinting: wider feels faster
 export const FOV_EASE = 8;               // how quickly the view widens/narrows (bigger = snappier)
-export const JUMP_SPEED = 5;             // units/s upward when you jump, same on every planet (at 5 gravity: ~2.5 high)
+export const JUMP_SPEED = 7;             // units/s upward when you jump, same on every planet (at 5 gravity: ~4.9 high, onto cottage roofs)
 export const MOUSE_SENSITIVITY = 0.002;  // radians of turn per pixel of mouse movement (approx, seems like it works well)
 
 // world chunks

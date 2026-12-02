@@ -1,7 +1,9 @@
-// Real physics for broken shards (Rapier): they fall, bump into each other, tip over, slide and land on what's still standing.
+// Real physics (Rapier) for the surface world: broken shards fall, bump into each other, tip over, slide and land on
+// what's still standing, and the player walks into walls, onto roofs and over rubble instead of through them.
 
 import RAPIER from '@dimforge/rapier3d-compat';
 import { volumeOf } from './fracture.js';
+import { PLAYER_HEIGHT, PLAYER_RADIUS, STEP_HEIGHT } from '../constants.js';
 
 await RAPIER.init(); // loads Rapier's compiled code, once, before anything here gets used
 
@@ -10,10 +12,13 @@ const MAX_STEPS = 4;  // per frame at most, so a slow frame doesn't snowball int
 const DAMPING = 0.1;          // a bit of air drag, so shards slow down a little
 const SPIN_DAMPING = 0.5;     // more drag on spinning, so thin slabs leaning on each other stop rocking and settle
 const MIN_THICKNESS = 0.02;   // pieces thinner than this get no collider (see thicknessOf())
+const SKIN = 0.01;            // the player stays this far from anything it touches, so it doesn't get stuck in walls
+const SNAP_DOWN = 0.3;        // walking off something lower than this keeps you on the ground instead of a tiny fall
+const GROUND_SIZE = 500;      // the ground slab reaches this far from the player each way (chunks unload way before that)
 
 /**
- * The physics world for one planet. Only broken buildings are in it: their standing part doesn't move (fixed), their
- * loose shards do (dynamic). Buildings nobody hit aren't in it yet.
+ * The physics world for one planet. Every loaded building is in it: its standing part doesn't move (fixed), its
+ * loose shards do (dynamic). Plus the player.
  */
 export class ShardPhysics {
 	/** @param {number} gravity units/s^2, downward */
@@ -22,12 +27,55 @@ export class ShardPhysics {
 		this.world.timestep = STEP;
 		this.leftover = 0; // time not stepped yet, less than one STEP
 
-		// The ground: a huge flat slab with its top at y = 0.
-		this.world.createCollider(RAPIER.ColliderDesc.cuboid(10000, 1, 10000).setTranslation(0, -1, 0));
+		// The ground: a flat slab with its top at y = 0 that follows the player around (see movePlayer()), so it never
+		// runs out. Not one giant slab: at 10000 wide, rounding errors let the player sink right through it.
+		this.ground = this.world.createCollider(RAPIER.ColliderDesc.cuboid(GROUND_SIZE, 1, GROUND_SIZE).setTranslation(0, -1, 0));
 
-		// building -> { standing, standingBody, bodies }: which standing shard its fixed body was made from, and a
-		// body for each loose shard (Map shard -> body).
+		// building -> { standing, standingBody, bodies }: which standing shard its fixed body was made from (null = the
+		// whole building, nobody hit it yet), and a body for each loose shard (Map shard -> body).
 		this.buildings = new Map();
+
+		// The player: a capsule (a cylinder with half balls on the ends) PLAYER_HEIGHT tall. It has no body, Rapier's
+		// character controller moves it: it slides along walls, steps up onto low things and says when you're on the ground.
+		this.player = this.world.createCollider(RAPIER.ColliderDesc.capsule(PLAYER_HEIGHT / 2 - PLAYER_RADIUS, PLAYER_RADIUS));
+		this.controller = this.world.createCharacterController(SKIN);
+		this.controller.enableAutostep(STEP_HEIGHT, PLAYER_RADIUS, true); // true = rubble counts as a step too
+		this.controller.enableSnapToGround(SNAP_DOWN);
+	}
+
+	/**
+	 * Put a building nobody has hit yet into the physics, so the player can't walk through it.
+	 * @param {object} building record from SurfaceWorld.chunks
+	 * @param {{ faces: THREE.Vector3[][] }[]} pieces its solids, from getSolids()
+	 */
+	addBuilding(building, pieces) {
+		const standingBody = this.fixedBody(building.model.position, pieces);
+		this.buildings.set(building, { standing: null, standingBody, bodies: new Map() });
+	}
+
+	/**
+	 * Try to move the player, stopping at (and sliding along) anything in the way.
+	 * @param {THREE.Vector3} feet where the player's feet are, gets moved to where they end up
+	 * @param {THREE.Vector3} move how far to try to go this frame
+	 * @returns {{ moved: { x: number, y: number, z: number }, grounded: boolean }} how far it actually went, and
+	 *   whether it's standing on something now
+	 */
+	movePlayer(feet, move) {
+		const middle = PLAYER_HEIGHT / 2; // the capsule's position is its middle, not its feet
+		this.ground.setTranslation({ x: feet.x, y: -1, z: feet.z }); // flat everywhere, so sliding it along changes nothing else
+		this.player.setTranslation({ x: feet.x, y: feet.y + middle, z: feet.z });
+		this.controller.computeColliderMovement(this.player, move);
+		const moved = this.controller.computedMovement();
+		feet.set(feet.x + moved.x, feet.y + moved.y, feet.z + moved.z);
+		this.player.setTranslation({ x: feet.x, y: feet.y + middle, z: feet.z }); // so falling shards bump into it here
+		return { moved, grounded: this.controller.computedGrounded() };
+	}
+
+	/** A body that never moves, made of these pieces (in the building's space), placed where the building is. */
+	fixedBody(origin, pieces) {
+		const body = this.world.createRigidBody(RAPIER.RigidBodyDesc.fixed().setTranslation(origin.x, origin.y, origin.z));
+		this.addPieces(body, pieces, { x: 0, y: 0, z: 0 });
+		return body;
 	}
 
 	/**
@@ -54,12 +102,7 @@ export class ShardPhysics {
 		if (standing !== entry.standing) {
 			if (entry.standingBody) this.world.removeRigidBody(entry.standingBody);
 			entry.standingBody = null;
-			if (standing) {
-				// Fixed = never moves. Its pieces are already in the building's space, so the body just goes where the building is.
-				const body = this.world.createRigidBody(RAPIER.RigidBodyDesc.fixed().setTranslation(origin.x, origin.y, origin.z));
-				this.addPieces(body, standing.pieces, { x: 0, y: 0, z: 0 });
-				entry.standingBody = body;
-			}
+			if (standing) entry.standingBody = this.fixedBody(origin, standing.pieces);
 			entry.standing = standing;
 			// Shards that settled on the old standing part are asleep and won't notice it changed, so wake them up.
 			for (const body of entry.bodies.values()) body.wakeUp();

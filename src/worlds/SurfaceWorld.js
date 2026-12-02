@@ -19,6 +19,7 @@ import { createCottage, createTower, disposeBuilding, getSolids, setBuildingHigh
 const Y_AXIS = new THREE.Vector3(0, 1, 0);
 const MAX_PITCH = Math.PI / 2 - 0.01; // slightly less than straight up/down so the view can't flip over
 const SPAWN_CLEAR_RADIUS = 8; // no buildings this close to the center, so you never spawn inside one (also covers the NPC)
+const SPAWN_DROP = 0.05; // you start this far above the ground and drop onto it (see enter())
 const NPC_POSITION = new THREE.Vector3(5, 0, -5); // in front of spawn, off to the right
 const GRID_SPACING = 2; // visual only distance between the ground grid lines
 const GROUND_SIZE = (2 * VIEW_DISTANCE + 1) * CHUNK_SIZE; // covers every loaded chunk (5 chunks across = 160 units)
@@ -66,6 +67,7 @@ export class SurfaceWorld {
 
 		this.keys = new Set(); // codes of keys currently held down, e.g. 'KeyW'
 		this.upSpeed = 0; // units/s, positive = going up (jumping), negative = falling back down
+		this.grounded = true; // standing on something (the ground, a roof, rubble), so you can jump
 
 		// Loaded chunks, keyed by chunkKey(cx, cz). Each is { cx, cz, buildings }, where buildings holds
 		// { model, x, z, width, depth, height }. x/z is the footprint center on the ground, numbers are kept
@@ -135,8 +137,11 @@ export class SurfaceWorld {
 		this.talkZoneCenter = this.npc.userData.talkZone.getWorldPosition(new THREE.Vector3()); // NPC never moves, so compute once
 		this.inTalkZone = false;
 
-		this.camera.position.set(0, EYE_HEIGHT, 0); //set start position as center of map, no need to change later
+		// Start in the center of the map, a hair above the ground: starting exactly on it puts you inside Rapier's
+		// skin, and then you sink right through.
+		this.camera.position.set(0, EYE_HEIGHT + SPAWN_DROP, 0);
 		this.upSpeed = 0; // start on the ground, not mid-jump
+		this.grounded = true;
 
 		this.yaw = 0;
 		this.pitch = 0;
@@ -262,6 +267,7 @@ export class SurfaceWorld {
 			const building = { model, x, z, width, depth, height };
 			model.userData.building = building; // so a raycast hit on the model can find its record (same idea as the NPC's talkZone)
 			chunk.buildings.push(building);
+			this.physics.addBuilding(building, getSolids(model)); // so you can't walk through it
 		}
 
 		this.chunks.set(chunkKey(cx, cz), chunk);
@@ -296,21 +302,23 @@ export class SurfaceWorld {
 		if (moving) {
 			move.normalize(); // so diagonals aren't faster
 			move.applyAxisAngle(Y_AXIS, this.yaw); // rotate into world space to match where you're facing
-			this.camera.position.addScaledVector(move, (sprinting ? SPRINT_SPEED : WALK_SPEED) * dt);
+			move.multiplyScalar((sprinting ? SPRINT_SPEED : WALK_SPEED) * dt); // now it's how far to go this frame
 		}
 
-		// Jumping: space gives you an upward speed, the planet's gravity takes it away, until you're back on the ground.
+		// Jumping: space gives you an upward speed, the planet's gravity takes it away, until you land on something.
 		// Same JUMP_SPEED everywhere, so low gravity planets send you higher (height = JUMP_SPEED^2 / (2 * gravity)).
-		const onGround = this.camera.position.y <= EYE_HEIGHT;
-		if (onGround && this.keys.has('Space') && !this.hud.isDialogOpen) this.upSpeed = JUMP_SPEED;
-		if (!onGround || this.upSpeed > 0) {
-			this.upSpeed -= this.planet.gravity * dt; // gravity changes the speed...
-			this.camera.position.y += this.upSpeed * dt; // ...and the speed changes the height
-			if (this.camera.position.y <= EYE_HEIGHT) { // landed (or went a bit into the ground this frame)
-				this.camera.position.y = EYE_HEIGHT;
-				this.upSpeed = 0;
-			}
-		}
+		if (this.grounded && this.keys.has('Space') && !this.hud.isDialogOpen) this.upSpeed = JUMP_SPEED;
+		this.upSpeed -= this.planet.gravity * dt; // gravity changes the speed...
+		move.y = this.upSpeed * dt;               // ...and the speed changes the height
+
+		// Rapier moves the player as far as it can go: it stops at walls (sliding along them), roofs, rubble, the ground.
+		const feet = this.camera.position.clone();
+		feet.y -= EYE_HEIGHT;
+		const { moved, grounded } = this.physics.movePlayer(feet, move);
+		this.camera.position.set(feet.x, feet.y + EYE_HEIGHT, feet.z);
+		this.grounded = grounded;
+		if (grounded && this.upSpeed < 0) this.upSpeed = 0;                  // standing on something: stop falling
+		if (this.upSpeed > 0 && moved.y < move.y - 0.001) this.upSpeed = 0; // bumped your head going up: start falling
 
 		// Sprinting widens the view. It slides there a bit each frame instead of jumping (1 - e^(-k*dt) is the same
 		// slide no matter the frame rate).
