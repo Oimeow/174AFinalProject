@@ -6,7 +6,7 @@ import {
 	CHUNK_SIZE, VIEW_DISTANCE, CHUNK_MARGIN,
 	CITY_NOISE_SCALE, CITY_EMPTY_BELOW, CITY_FULL_ABOVE,
 	MAX_BUILDINGS_PER_CHUNK, BUILDING_GAP, TOWER_CHANCE, COTTAGE, TOWER,
-	TARGET_RANGE, MIN_REACH, MAX_REACH, WEAK_SHARD_VOLUME, STRONG_SHARD_VOLUME, MIN_SHARDS, MAX_SHARDS, CLICK_STRENGTH,
+	TARGET_RANGE, MIN_REACH, MAX_REACH, WEAK_SHARD_VOLUME, STRONG_SHARD_VOLUME, MIN_SHARDS, MAX_SHARDS, CLICK_STRENGTH, MAX_BLAST_SPEED,
 } from '../constants.js';
 import { breakShards, pickShardSeeds, pickShellSeeds, piecesInReach, volumeInReach } from '../systems/fracture.js';
 import { SimplexNoise } from 'three/examples/jsm/math/SimplexNoise.js';
@@ -377,7 +377,8 @@ export class SurfaceWorld {
 		building.shards = dropFloating(shards, standing); // parts left hanging in the air break off too
 		showShards(building.model, building.shards);
 
-		this.physics.sync(building); // new shards start falling, the standing part gets rebuilt
+		// New shards start flying away from the hit, the standing part gets rebuilt.
+		this.physics.sync(building, { center: impact, reach, speed: MAX_BLAST_SPEED * power });
 	}
 
 	handleMouseMove = (event) => {

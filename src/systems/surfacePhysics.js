@@ -34,8 +34,10 @@ export class ShardPhysics {
 	 * Bring the physics in line with a building's shards after a hit: bodies for new shards, remove the ones for shards
 	 * that got split up, and rebuild the standing part if it changed.
 	 * @param {object} building record from SurfaceWorld.chunks, with shards from shatter()
+	 * @param {{ center: THREE.Vector3, reach: number, speed: number }} [blast] the hit (in the building's space): new
+	 *   shards fly away from center, at speed right next to it, slower farther out, not at all past reach
 	 */
-	sync(building) {
+	sync(building, blast) {
 		if (!this.buildings.has(building)) this.buildings.set(building, { standing: null, standingBody: null, bodies: new Map() });
 		const entry = this.buildings.get(building);
 		const origin = building.model.position; // shards are in the building's space, physics is in world space
@@ -77,6 +79,12 @@ export class ShardPhysics {
 			// Pieces were saved where they were when the shard was made, around shard.center. The body's middle is that center.
 			if (this.addPieces(body, shard.pieces, shard.center) > 0) {
 				entry.bodies.set(shard, body);
+				if (blast) {
+					const away = position.clone().sub(blast.center); // from the hit to the shard's middle
+					const speed = blast.speed * Math.max(0, 1 - away.length() / blast.reach);
+					away.normalize().multiplyScalar(speed);
+					body.setLinvel({ x: away.x, y: away.y, z: away.z }, true);
+				}
 			} else {
 				this.world.removeRigidBody(body); // only paper-thin slivers: nothing to collide with
 				shard.model.visible = false;      // hide it instead of leaving it hanging in the air

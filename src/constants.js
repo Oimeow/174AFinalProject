@@ -36,4 +36,5 @@ export const WEAK_SHARD_VOLUME = 1.5;    // about how big (cubic units) shards f
 export const STRONG_SHARD_VOLUME = 0.7;  // ...and from the strongest (walls are 0.3 thick, so that's about 1.5 x 1.5 of wall)
 export const MIN_SHARDS = 5;             // limits on how many shards one hit makes, no matter the volumes above
 export const MAX_SHARDS = 120;
+export const MAX_BLAST_SPEED = 100;       // how fast (units/s) shards right at the hit fly away from it at strength 1
 export const CLICK_STRENGTH = 0.5;       // strength of a click, 0..1
