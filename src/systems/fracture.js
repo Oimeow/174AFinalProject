@@ -6,6 +6,7 @@
 import * as THREE from 'three';
 
 const SHELL_COUNT = 32;     // seeds in the shell around a hit, see pickShellSeeds()
+const CUT_RANGE = 2;        // standing parts this many reaches from a hit get cut too, see breakShards()
 // Limits for hitting loose shards again (or clicking would never stop adding pieces).
 const MIN_SPLIT_SIZE = 1.5; // shards with every side shorter than this don't split any further
 const MAX_SPLIT = 3;        // a loose shard splits into at most this many
@@ -164,14 +165,17 @@ export function breakShards(shards, impact, reach, seeds, shell) {
 			continue;
 		}
 
-		// Still standing: what the seeds own breaks off, what the shell owns stays standing (as does anything out of reach).
+		// Still standing: what the seeds own breaks off, what the shell owns stays standing (as does anything farther).
+		// A shard can stick out a bit past reach, so cut everything a bit farther than that too. Otherwise a part just
+		// outside reach (a beam) stays whole while the wall it's built into gets cut, and the broken wall ends up inside it.
 		const allSeeds = [...seeds, ...shell];
-		const standing = pieces.filter((piece) => !inReach.includes(piece));
+		const near = pieces.filter((piece) => boundsOf([piece]).distanceToPoint(impact) <= reach * CUT_RANGE);
+		const standing = pieces.filter((piece) => !near.includes(piece));
 		for (const seed of seeds) {
-			const cell = cutPieces(inReach, seed, allSeeds);
+			const cell = cutPieces(near, seed, allSeeds);
 			if (cell.length > 0) result.push({ broken: true, pieces: cell });
 		}
-		for (const seed of shell) standing.push(...cutPieces(inReach, seed, allSeeds));
+		for (const seed of shell) standing.push(...cutPieces(near, seed, allSeeds));
 		if (standing.length > 0) result.push({ broken: false, pieces: standing });
 	}
 	return result;
@@ -326,8 +330,8 @@ function insideConvex(p, faces) {
 	return faces.every((face) => faceNormal(face).dot(new THREE.Vector3().subVectors(p, face[0])) <= 0);
 }
 
-/** Volume of a solid: add up the pyramids from one of its corners to every triangle. */
-function volumeOf(faces) {
+/** Volume of a convex solid (cubic units): add up the pyramids from one of its corners to every triangle. */
+export function volumeOf(faces) {
 	const tip = faces[0][0];
 	let volume = 0;
 	for (const face of faces) {

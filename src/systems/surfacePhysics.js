@@ -1,11 +1,15 @@
 // Real physics for broken shards (Rapier): they fall, bump into each other, tip over, slide and land on what's still standing.
 
 import RAPIER from '@dimforge/rapier3d-compat';
+import { volumeOf } from './fracture.js';
 
 await RAPIER.init(); // loads Rapier's compiled code, once, before anything here gets used
 
 const STEP = 1 / 60;  // Rapier works best with the same step every time, so frames get split into these
 const MAX_STEPS = 4;  // per frame at most, so a slow frame doesn't snowball into more and more work
+const DAMPING = 0.1;          // a bit of air drag, so shards slow down a little
+const SPIN_DAMPING = 0.5;     // more drag on spinning, so thin slabs leaning on each other stop rocking and settle
+const MIN_THICKNESS = 0.02;   // pieces thinner than this get no collider (see thicknessOf())
 
 /**
  * The physics world for one planet. Only broken buildings are in it: their standing part doesn't move (fixed), their
@@ -55,6 +59,8 @@ export class ShardPhysics {
 				entry.standingBody = body;
 			}
 			entry.standing = standing;
+			// Shards that settled on the old standing part are asleep and won't notice it changed, so wake them up.
+			for (const body of entry.bodies.values()) body.wakeUp();
 		}
 
 		for (const shard of building.shards) {
@@ -64,23 +70,30 @@ export class ShardPhysics {
 				RAPIER.RigidBodyDesc.dynamic()
 					.setTranslation(origin.x + position.x, origin.y + position.y, origin.z + position.z)
 					.setRotation(quaternion)
+					.setLinearDamping(DAMPING)
+					.setAngularDamping(SPIN_DAMPING)
+					.setCcdEnabled(true) // checks the whole path each step, so fast shards can't sink deep into thin walls and get shot back out
 			);
 			// Pieces were saved where they were when the shard was made, around shard.center. The body's middle is that center.
 			if (this.addPieces(body, shard.pieces, shard.center) > 0) {
 				entry.bodies.set(shard, body);
 			} else {
-				this.world.removeRigidBody(body); // only paper-thin slivers: nothing to collide with, leave it be
+				this.world.removeRigidBody(body); // only paper-thin slivers: nothing to collide with
+				shard.model.visible = false;      // hide it instead of leaving it hanging in the air
 			}
 		}
 	}
 
 	/**
 	 * One collider per piece (they're all convex, which is what Rapier's convex hulls need).
-	 * @returns {number} how many colliders it added (slivers with no volume get skipped)
+	 * Paper-thin slivers get skipped: they have no clear "outside" direction, so Rapier pushes on them in random
+	 * directions and they can fling the shards around them.
+	 * @returns {number} how many colliders it added
 	 */
 	addPieces(body, pieces, center) {
 		let added = 0;
 		for (const piece of pieces) {
+			if (thicknessOf(piece.faces) < MIN_THICKNESS) continue;
 			const corners = piece.faces.flat().flatMap((p) => [p.x - center.x, p.y - center.y, p.z - center.z]);
 			const desc = RAPIER.ColliderDesc.convexHull(new Float32Array(corners));
 			if (!desc) continue; // flat, no hull
@@ -129,3 +142,16 @@ export class ShardPhysics {
 	}
 }
 
+/**
+ * About how thick a convex solid is: its volume over its surface area, times 2. Exact for a big flat slab,
+ * a cube of side s gives s/3. Slivers that are thin in any direction come out small.
+ */
+function thicknessOf(faces) {
+	let area = 0;
+	for (const face of faces) {
+		for (let i = 1; i + 1 < face.length; i++) {
+			area += face[i].clone().sub(face[0]).cross(face[i + 1].clone().sub(face[0])).length() / 2;
+		}
+	}
+	return area > 0 ? 2 * volumeOf(faces) / area : 0;
+}
