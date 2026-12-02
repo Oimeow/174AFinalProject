@@ -1,6 +1,9 @@
 import * as THREE from 'three';
 import { Star, Planet } from './spaceObjects.js'
 
+const G = 10.0;
+const ROTATIONAL_SCALE = 0.05;
+
 /**
  * Generate a JSON object for the environment.
  * @param {JSON} star given star of the system
@@ -16,9 +19,9 @@ export function randomGenerateSpace(numPlanets = 8) {
     };
 
     const star = new Star({
-        radius: 100,
+        radius: 30,
         color: 0xffcc44,  // nice looking color,
-        mass: 1_000
+        mass: Math.pow(30, 2)
     });
 
     space.star = star;
@@ -30,11 +33,13 @@ export function randomGenerateSpace(numPlanets = 8) {
     for (let i = 0; i < numPlanets; i++) {
         const dist = d_prev + dd * Math.cbrt(i + 1);
         const radius = randomf(0.6, 0.8) * (dist - d_prev) * 0.3;
+        const mass = Math.pow(radius, 3);
 
-        const omega = Math.sqrt(star.mass / Math.pow(dist, 3));
+        const omega = Math.sqrt(ROTATIONAL_SCALE * G * star.mass / Math.pow(dist, 3));
 
         const p = new Planet({
             radius: radius,
+            mass: mass,
             color: randomHSL(0.5, 1.0, 0.5, 1.0),
             orbitRadius: dist,
             omega: omega,
@@ -65,6 +70,31 @@ export function updateSpace(space, dt) {
     for (const p of space.planets) {
         p.update(dt * 10);
     }
+}
+
+
+export function getGravity(space, pos) {
+    const acceleration = new THREE.Vector3();
+    const dir = new THREE.Vector3();
+    const bodyPos = new THREE.Vector3();
+
+    const eps = 0.001;  // used in case bodies get too close
+
+    const bodies = [space.star, ...space.planets];  //  "..." unpacks
+
+    for (const body of bodies) {
+        body.obj.getWorldPosition(bodyPos);
+
+        dir.subVectors(bodyPos, pos);
+
+        const r = eps + Math.max(dir.length(), body.radius);
+        dir.normalize();
+        const mag = G * body.mass / (r * r);  // need to include G soon
+
+        acceleration.addScaledVector(dir, mag);
+    }
+
+    return acceleration
 }
 
 

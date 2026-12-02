@@ -34,6 +34,7 @@ export class Star {
 export class Planet {
     constructor({
         radius = 1,
+        mass = 1,
         color = 0xffffff,
         orbitRadius = 50,
         omega = 0.01,
@@ -42,6 +43,7 @@ export class Planet {
         hasTrail = true
     } = {}) {
         this.radius = radius;
+        this.mass = mass;
         this.orbitRadius = orbitRadius;
         this.omega = omega;
         this.angle = initialAngle;
