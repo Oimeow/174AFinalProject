@@ -71,7 +71,15 @@ function animate() {
 
 	SPACE.updateSpace(space, dt);
 
-	helper.transitionToSurface(cameraSphere, dt);
+	// transition to surface if colliding with a planet
+	let collidingPlanetsList = helper.listCollidingPlanets(cameraSphere, space.planets);
+	if (collidingPlanetsList.length > 0) {
+		helper.transitionToSurface(cameraSphere, dt);
+	}
+	else {
+		cameraSphere.material.opacity = 0.0;	
+	}
+
 
 	renderer.render( scene, camera );
 

@@ -169,13 +169,23 @@ export function createCameraSphere(camera) {
 }
 
 /**
- * Returns a list of planets that are colliding with the camera's sphere, as determined by isColliding
+ * Returns a list of planets whose atmosphere is colliding with the camera's sphere, as determined by isColliding
  * 
- * @param {*} camera 
+ * We do not cconsider collisions with stars in this function.
+ * 
+ * @param {THREE.Mesh} cameraSphere the sphere mesh associated with the camera
+ * @param {Planet[]} planetsList a list of planets, as provided by space.planets
+ * 
+ * @returns {Planet[]} a list of planets in which we collide
  */
-export function listCollidingPlanets(cameraSphere) {
+export function listCollidingPlanets(cameraSphere, planetsList) {
 	let collidingList = [];
 
+	for (let planet of planetsList) {
+		if (isColliding(planet.atmosphere, cameraSphere)) {
+			collidingList.push(planet);
+		}		
+	}
 
 	return collidingList;
 }
