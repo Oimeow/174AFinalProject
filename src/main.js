@@ -82,12 +82,25 @@ function animate() {
 
 	// transition to surface if colliding with a planet
 	let collidingPlanetsList = helper.listCollidingPlanets(ship.mesh, space.planets);
+	let isCollidingWithSun = helper.isColliding(ship.mesh, space.star.obj);
+	let red = new THREE.Color(1, 0, 0);
 	if (collidingPlanetsList.length > 0) {
 		helper.transitionToSurface(space, ship, cameraSphere, dt);
 	}
+	// kill the game if the player does an Icarus
+	else if (isCollidingWithSun && !(cameraSphere.material.color.equals(red))) {
+		cameraSphere.material.opacity = 1.0;
+		cameraSphere.material.color = red;
+		window.localStorage.clear();
+		window.navigation.reload();
+		
+	}
+	// don't influence view otherwise
 	else {
 		cameraSphere.material.opacity = 0.0;	
 	}
+
+
 
 	renderer.render( scene, camera );
 }
