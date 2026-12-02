@@ -12,6 +12,7 @@ import { breakShards, pickShardSeeds, pickShellSeeds, piecesInReach, volumeInRea
 import { SimplexNoise } from 'three/examples/jsm/math/SimplexNoise.js';
 import { createRandom, chunkSeed } from '../systems/random.js';
 import { updateFalling } from '../systems/surfacePhysics.js';
+import { dropFloating } from '../systems/support.js';
 import { createNpc, TALK_RADIUS } from '../models/npc.js';
 import { createCottage, createTower, disposeBuilding, getSolids, setBuildingHighlight, showShards } from '../models/building.js';
 
@@ -347,7 +348,7 @@ export class SurfaceWorld {
 
 	/**
 	 * Break a building into shards around the spot that got hit, can be done again and again. The broken
-	 * shards fall, what's left keeps standing.
+	 * shards fall, and so does anything no longer connected to the ground. What's left keeps standing.
 	 * @param {object} building record from this.chunks
 	 * @param {THREE.Vector3} worldPoint where the crosshair ray hit it
 	 * @param {number} strength how hard the hit is, 0..1. Stronger -> breaks farther, into more shards
@@ -369,7 +370,9 @@ export class SurfaceWorld {
 		const shardCount = Math.round(THREE.MathUtils.clamp(volumeInReach(pieces, impact, reach) / shardVolume, MIN_SHARDS, MAX_SHARDS));
 
 		const seeds = pickShardSeeds(pieces, impact, shardCount, reach);
-		building.shards = breakShards(building.shards, impact, reach, seeds, pickShellSeeds(impact, reach));
+		const standing = building.shards.find((shard) => !shard.broken);
+		const shards = breakShards(building.shards, impact, reach, seeds, pickShellSeeds(impact, reach));
+		building.shards = dropFloating(shards, standing); // parts left hanging in the air break off too
 		showShards(building.model, building.shards);
 
 		for (const shard of building.shards) {
