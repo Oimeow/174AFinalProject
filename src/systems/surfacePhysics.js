@@ -71,6 +71,24 @@ export class ShardPhysics {
 		return { moved, grounded: this.controller.computedGrounded() };
 	}
 
+	/**
+	 * A ball flying through the air (a bomb). Gravity pulls it down, it bounces off anything it hits.
+	 * @param {THREE.Vector3} position where it starts (world space)
+	 * @param {THREE.Vector3} velocity units/s
+	 * @param {number} radius
+	 * @returns {RAPIER.RigidBody} move its mesh to body.translation() every frame
+	 */
+	addBall(position, velocity, radius) {
+		const body = this.world.createRigidBody(
+			RAPIER.RigidBodyDesc.dynamic()
+				.setTranslation(position.x, position.y, position.z)
+				.setLinvel(velocity.x, velocity.y, velocity.z)
+				.setCcdEnabled(true) // small and fast: without this it can skip right through a thin wall in one step
+		);
+		this.world.createCollider(RAPIER.ColliderDesc.ball(radius), body);
+		return body;
+	}
+
 	/** A body that never moves, made of these pieces (in the building's space), placed where the building is. */
 	fixedBody(origin, pieces) {
 		const body = this.world.createRigidBody(RAPIER.RigidBodyDesc.fixed().setTranslation(origin.x, origin.y, origin.z));

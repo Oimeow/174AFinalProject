@@ -46,3 +46,7 @@ export const MIN_SHARDS = 5;             // limits on how many shards one hit ma
 export const MAX_SHARDS = 120;
 export const MAX_BLAST_SPEED = 100;       // how fast (units/s) shards right at the hit fly away from it at strength 1
 export const CLICK_STRENGTH = 0.5;       // strength of a click, 0..1
+
+// bombs
+export const THROW_SPEED = 20;           // units/s a bomb leaves your hand at, toward where you're looking
+export const BOMB_RADIUS = 0.2;          // size of the ball

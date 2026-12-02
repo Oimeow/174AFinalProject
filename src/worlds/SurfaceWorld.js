@@ -7,6 +7,7 @@ import {
 	CITY_NOISE_SCALE, CITY_EMPTY_BELOW, CITY_FULL_ABOVE,
 	MAX_BUILDINGS_PER_CHUNK, BUILDING_GAP, TOWER_CHANCE, COTTAGE, TOWER,
 	TARGET_RANGE, MIN_REACH, MAX_REACH, WEAK_SHARD_VOLUME, STRONG_SHARD_VOLUME, MIN_SHARDS, MAX_SHARDS, CLICK_STRENGTH, MAX_BLAST_SPEED,
+	THROW_SPEED, BOMB_RADIUS,
 } from '../constants.js';
 import { breakShards, pickShardSeeds, pickShellSeeds, piecesInReach, volumeInReach } from '../systems/fracture.js';
 import { SimplexNoise } from 'three/examples/jsm/math/SimplexNoise.js';
@@ -20,6 +21,7 @@ const Y_AXIS = new THREE.Vector3(0, 1, 0);
 const MAX_PITCH = Math.PI / 2 - 0.01; // slightly less than straight up/down so the view can't flip over
 const SPAWN_CLEAR_RADIUS = 8; // no buildings this close to the center, so you never spawn inside one (also covers the NPC)
 const SPAWN_DROP = 0.05; // you start this far above the ground and drop onto it (see enter())
+const THROW_FROM = 0.8; // bombs start this far in front of your eyes: outside your own body (0.4 wide each way)
 const NPC_POSITION = new THREE.Vector3(5, 0, -5); // in front of spawn, off to the right
 const GRID_SPACING = 2; // visual only distance between the ground grid lines
 const GROUND_SIZE = (2 * VIEW_DISTANCE + 1) * CHUNK_SIZE; // covers every loaded chunk (5 chunks across = 160 units)
@@ -68,6 +70,7 @@ export class SurfaceWorld {
 		this.keys = new Set(); // codes of keys currently held down, e.g. 'KeyW'
 		this.upSpeed = 0; // units/s, positive = going up (jumping), negative = falling back down
 		this.grounded = true; // standing on something (the ground, a roof, rubble), so you can jump
+		this.bombs = []; // thrown bombs still flying around: { mesh, body }
 
 		// Loaded chunks, keyed by chunkKey(cx, cz). Each is { cx, cz, buildings }, where buildings holds
 		// { model, x, z, width, depth, height }. x/z is the footprint center on the ground, numbers are kept
@@ -330,6 +333,7 @@ export class SurfaceWorld {
 
 		this.updateChunks();
 		this.physics.step(dt);
+		this.updateBombs();
 		this.updateTarget();
 
 		// Ground + grid follow the player. Snapped to whole grid squares so the lines stay put
@@ -377,9 +381,32 @@ export class SurfaceWorld {
 			this.renderer.domElement.requestPointerLock(); // first click: hides cursor, gives raw mouse movement. Esc releases.
 			return;
 		}
-		// Mouse already captured: a click breaks whatever you're aiming at.
-		if (this.target) this.shatter(this.target, this.targetPoint, CLICK_STRENGTH);
+		this.throwBomb(); // mouse already captured: a click throws a bomb
 	};
+
+	/** Throw a bomb from just in front of your eyes, toward where you're looking. Rapier's gravity makes it arc. */
+	throwBomb() {
+		this.camera.updateMatrixWorld(); // so the look direction below is this frame's, not last frame's
+		const look = this.camera.getWorldDirection(new THREE.Vector3());
+		const start = this.camera.position.clone().addScaledVector(look, THROW_FROM);
+
+		const mesh = new THREE.Mesh(
+			new THREE.SphereGeometry(BOMB_RADIUS, 16, 12),
+			new THREE.MeshPhongMaterial({ color: 0x222222, shininess: 80 })
+		);
+		mesh.position.copy(start);
+		this.scene.add(mesh);
+		const body = this.physics.addBall(start, look.multiplyScalar(THROW_SPEED), BOMB_RADIUS);
+		this.bombs.push({ mesh, body });
+	}
+
+	/** Put each bomb's mesh where its body is. */
+	updateBombs() {
+		for (const { mesh, body } of this.bombs) {
+			const p = body.translation();
+			mesh.position.set(p.x, p.y, p.z);
+		}
+	}
 
 	/**
 	 * Break a building into shards around the spot that got hit, can be done again and again. The broken
@@ -429,6 +456,8 @@ export class SurfaceWorld {
 		if (event.code === 'KeyE' && !event.repeat && this.inTalkZone && !this.hud.isDialogOpen) {
 			this.openTalk();
 		}
+		// Debug: F breaks whatever you're aiming at right away (what clicking did before bombs).
+		if (event.code === 'KeyF' && !event.repeat && this.target) this.shatter(this.target, this.targetPoint, CLICK_STRENGTH);
 	};
 	handleKeyUp = (event) => this.keys.delete(event.code);
 	handleBlur = () => this.keys.clear(); // if window lost focus: forget held keys so you don't keep walking
@@ -458,6 +487,7 @@ export class SurfaceWorld {
 		this.chunks.clear(); // meshes gone now, so drop records of them too
 		this.physics.free();
 		this.physics = null;
+		this.bombs = []; // their meshes went with the scene, their bodies with the physics
 		this.currentChunk = null;
 		this.target = null;
 		this.targetPoint = null;
