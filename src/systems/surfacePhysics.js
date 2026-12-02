@@ -1,8 +1,7 @@
-// Physics for broken shards. Big ones get real physics (Rapier): they fall, bump into each other, tip over, slide and
-// land on what's still standing. Small ones just fall straight down until they hit the ground, which is much cheaper.
+// Real physics for broken shards (Rapier): they fall, bump into each other, tip over, slide and land on what's still standing.
 
 import RAPIER from '@dimforge/rapier3d-compat';
-import { boundsOf, volumeOf } from './fracture.js';
+import { volumeOf } from './fracture.js';
 
 await RAPIER.init(); // loads Rapier's compiled code, once, before anything here gets used
 
@@ -11,7 +10,6 @@ const MAX_STEPS = 4;  // per frame at most, so a slow frame doesn't snowball int
 const DAMPING = 0.1;          // a bit of air drag, so shards slow down a little
 const SPIN_DAMPING = 0.5;     // more drag on spinning, so thin slabs leaning on each other stop rocking and settle
 const MIN_THICKNESS = 0.02;   // pieces thinner than this get no collider (see thicknessOf())
-const BIG_VOLUME = 1;         // shards at least this big (cubic units, about a 2x2 slab of wall) get real physics
 
 /**
  * The physics world for one planet. Only broken buildings are in it: their standing part doesn't move (fixed), their
@@ -22,14 +20,13 @@ export class ShardPhysics {
 	constructor(gravity) {
 		this.world = new RAPIER.World({ x: 0, y: -gravity, z: 0 });
 		this.world.timestep = STEP;
-		this.gravity = gravity; // for the small shards, which fall without Rapier
 		this.leftover = 0; // time not stepped yet, less than one STEP
 
 		// The ground: a huge flat slab with its top at y = 0.
 		this.world.createCollider(RAPIER.ColliderDesc.cuboid(10000, 1, 10000).setTranslation(0, -1, 0));
 
-		// building -> { standing, standingBody, bodies, falling }: which standing shard its fixed body was made from,
-		// a body for each big loose shard (Map shard -> body), and the small shards still falling.
+		// building -> { standing, standingBody, bodies }: which standing shard its fixed body was made from, and a
+		// body for each loose shard (Map shard -> body).
 		this.buildings = new Map();
 	}
 
@@ -39,20 +36,17 @@ export class ShardPhysics {
 	 * @param {object} building record from SurfaceWorld.chunks, with shards from shatter()
 	 */
 	sync(building) {
-		if (!this.buildings.has(building)) {
-			this.buildings.set(building, { standing: null, standingBody: null, bodies: new Map(), falling: [] });
-		}
+		if (!this.buildings.has(building)) this.buildings.set(building, { standing: null, standingBody: null, bodies: new Map() });
 		const entry = this.buildings.get(building);
 		const origin = building.model.position; // shards are in the building's space, physics is in world space
 
-		// Shards that aren't there anymore (they got split into smaller ones) lose their body, or stop falling.
+		// Shards that aren't there anymore (they got split into smaller ones) lose their body.
 		const current = new Set(building.shards);
 		for (const [shard, body] of entry.bodies) {
 			if (current.has(shard)) continue;
 			this.world.removeRigidBody(body);
 			entry.bodies.delete(shard);
 		}
-		entry.falling = entry.falling.filter((shard) => current.has(shard));
 
 		const standing = building.shards.find((shard) => !shard.broken) ?? null;
 		if (standing !== entry.standing) {
@@ -70,15 +64,7 @@ export class ShardPhysics {
 		}
 
 		for (const shard of building.shards) {
-			if (!shard.broken || entry.bodies.has(shard) || shard.fall) continue; // standing, or already taken care of
-
-			// Small: no body, it just falls straight down (see step()). bottom = how far its lowest corner is below its middle.
-			if (shard.pieces.reduce((sum, piece) => sum + volumeOf(piece.faces), 0) < BIG_VOLUME) {
-				shard.fall = { speed: 0, bottom: boundsOf(shard.pieces).min.y - shard.center.y };
-				entry.falling.push(shard);
-				continue;
-			}
-
+			if (!shard.broken || entry.bodies.has(shard)) continue; // standing, or already has a body
 			const { position, quaternion } = shard.model; // where its mesh is in the building (its middle)
 			const body = this.world.createRigidBody(
 				RAPIER.RigidBodyDesc.dynamic()
@@ -127,14 +113,10 @@ export class ShardPhysics {
 	}
 
 	/**
-	 * Move time forward, then put every moving shard's mesh where its body is. Small shards fall on their own.
+	 * Move time forward, then put every moving shard's mesh where its body is.
 	 * @param {number} dt seconds since last frame
 	 */
 	step(dt) {
-		for (const entry of this.buildings.values()) {
-			entry.falling = entry.falling.filter((shard) => !this.fallOneFrame(shard, dt));
-		}
-
 		this.leftover = Math.min(this.leftover + dt, MAX_STEPS * STEP);
 		while (this.leftover >= STEP) {
 			this.world.step();
@@ -151,20 +133,6 @@ export class ShardPhysics {
 				shard.model.quaternion.set(r.x, r.y, r.z, r.w);
 			}
 		}
-	}
-
-	/**
-	 * Move a small shard down one frame (it doesn't bump into anything) and stop it at the ground (y = 0).
-	 * @returns {boolean} true once it has landed
-	 */
-	fallOneFrame(shard, dt) {
-		const { model, fall } = shard;
-		fall.speed += this.gravity * dt;           // gravity changes the speed...
-		model.position.y -= fall.speed * dt;       // ...and the speed changes the position
-		const lowest = model.position.y + fall.bottom; // y of its lowest corner
-		if (lowest > 0) return false;
-		model.position.y -= lowest; // it went a bit into the ground this frame, lift it back out
-		return true;
 	}
 
 	/** Free Rapier's memory (it isn't garbage collected). */
