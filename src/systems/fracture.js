@@ -12,29 +12,85 @@ const MAX_SPLIT = 3;        // a loose shard splits into at most this many
 const MAX_LOOSE = 400;      // a building with this many loose shards stops splitting them
 
 /**
- * Pick the shard centers ("seeds"): random spots inside the box, within reach of the impact. They get more
- * crowded toward the impact, so shards are smallest there.
- * @param {THREE.Vector3} min box corner (smallest x, y, z)
- * @param {THREE.Vector3} max opposite corner
- * @param {THREE.Vector3} impact where it got hit, same space as min/max
+ * Turn a solid block into thin upright panels, one per upright side, with nothing inside. No floor or ceiling.
+ * @param {THREE.Vector3[][]} faces convex solid
+ * @param {number} thickness of the panels
+ * @returns {THREE.Vector3[][][]} the panels, each one a convex solid
+ */
+export function hollowOut(faces, thickness) {
+	const panels = [];
+	let rest = faces;
+	for (const face of faces) {
+		const normal = faceNormal(face);
+		if (Math.abs(normal.y) > 0.01) continue; // not upright (floor, ceiling, slope)
+
+		// Cut along a plane a bit inside this side: the outer part is the panel, then carry on with what's left.
+		const offset = normal.dot(face[0]) - thickness;
+		panels.push(clipConvex(rest, normal.clone().negate(), -offset));
+		rest = clipConvex(rest, normal, offset);
+	}
+	return panels; // whatever is left in the middle becomes air
+}
+
+/**
+ * Everything a hit can break: the pieces within reach, where they are now.
+ * @param {object[]} shards
+ * @param {THREE.Vector3} impact
+ * @param {number} reach
+ * @returns {{ mesh: THREE.Mesh, faces: THREE.Vector3[][] }[]}
+ */
+export function piecesInReach(shards, impact, reach) {
+	return shards.flatMap((shard) => isFar(shard, impact, reach) ? [] : movedPieces(shard))
+		.filter((piece) => boundsOf([piece]).distanceToPoint(impact) <= reach);
+}
+
+/**
+ * About how much material (cubic units) is within reach: each piece's volume, times how much of its box is in the
+ * cube around the hit. Not exact for tilted pieces, but good enough to decide how many shards to make.
+ * @param {object[]} pieces from piecesInReach()
+ * @param {THREE.Vector3} impact
+ * @param {number} reach
+ */
+export function volumeInReach(pieces, impact, reach) {
+	const cube = new THREE.Box3().setFromCenterAndSize(impact, new THREE.Vector3().setScalar(2 * reach));
+	const boxVolume = (box) => {
+		const size = box.getSize(new THREE.Vector3()); // 0 if the box is empty
+		return size.x * size.y * size.z;
+	};
+	let total = 0;
+	for (const piece of pieces) {
+		const bounds = boundsOf([piece]);
+		const whole = boxVolume(bounds);
+		if (whole > 0) total += volumeOf(piece.faces) * boxVolume(bounds.intersect(cube)) / whole;
+	}
+	return total;
+}
+
+/**
+ * Pick the shard centers ("seeds"): random spots inside the material (not in the air inside a building), within reach
+ * of the impact. They get more crowded toward the impact, so shards are smallest there.
+ * @param {object[]} pieces from piecesInReach()
+ * @param {THREE.Vector3} impact where it got hit
  * @param {number} count how many shards
  * @param {number} reach how far from the impact things break
  * @param {() => number} [rng] random generator, Math.random by default
- * @returns {THREE.Vector3[]} seeds, all inside the box (at least 1, can be a bit fewer than count)
+ * @returns {THREE.Vector3[]} seeds (at least 1, can be a bit fewer than count)
  */
-export function pickShardSeeds(min, max, impact, count, reach, rng = Math.random) {
+export function pickShardSeeds(pieces, impact, count, reach, rng = Math.random) {
+	const boxes = pieces.map((piece) => boundsOf([piece])); // checked first, much cheaper than looking at every face
+	const insideMaterial = (p) => pieces.some((piece, i) => boxes[i].containsPoint(p) && insideConvex(p, piece.faces));
+
 	const seeds = [];
 	for (let i = 0; i < count; i++) {
-		// Random direction from the impact, random distance. The impact is on the surface, so about half land
-		// outside the box: retry those.
-		for (let tries = 0; tries < 20; tries++) {
+		// Random direction from the impact, random distance. Walls are thin, so most land in the air: retry those.
+		for (let tries = 0; tries < 60; tries++) {
 			const candidate = impact.clone().addScaledVector(randomDirection(rng), reach * rng());
-			if (!insideBox(candidate, min, max)) continue;
+			if (!insideMaterial(candidate)) continue;
 			seeds.push(candidate);
 			break;
 		}
 	}
-	if (seeds.length === 0) seeds.push(impact.clone().clamp(min, max)); // super unlucky: just use the impact itself
+	if (seeds.length === 0) seeds.push(impact.clone()); // super unlucky: just use the impact itself
 	return seeds;
 }
 
@@ -75,16 +131,12 @@ export function breakShards(shards, impact, reach, seeds, shell) {
 	const looseCount = shards.filter((shard) => shard.broken).length;
 	let splitsLeft = MAX_LOOSE - looseCount; // how many more shards splitting loose ones can add
 	for (const shard of shards) {
-		const { broken } = shard;
-		if (broken && shard.model) {
-			// Quick check with the ball around it, so far away shards cost almost nothing.
-			const ball = shard.model.geometry.boundingSphere.clone().applyMatrix4(shard.model.matrix);
-			if (ball.distanceToPoint(impact) > reach) {
-				result.push(shard);
-				continue;
-			}
+		if (isFar(shard, impact, reach)) {
+			result.push(shard); // the same object, so its mesh gets kept too
+			continue;
 		}
-		const pieces = broken ? movedPieces(shard) : shard.pieces;
+		const { broken } = shard;
+		const pieces = movedPieces(shard);
 		const inReach = pieces.filter((piece) => boundsOf([piece]).distanceToPoint(impact) <= reach);
 
 		if (inReach.length === 0) {
@@ -125,8 +177,16 @@ export function breakShards(shards, impact, reach, seeds, shell) {
 	return result;
 }
 
-/** A loose shard's pieces where they are now. shard.pieces stays where they were when the shard was made, only its mesh moves. */
+/** Quick check with the ball around a loose shard, so far away ones cost almost nothing. */
+function isFar(shard, impact, reach) {
+	if (!shard.broken) return false;
+	const ball = shard.model.geometry.boundingSphere.clone().applyMatrix4(shard.model.matrix);
+	return ball.distanceToPoint(impact) > reach;
+}
+
+/** A shard's pieces where they are now. shard.pieces stays where they were when the shard was made, only its mesh moves. */
 function movedPieces(shard) {
+	if (!shard.broken) return shard.pieces; // still standing, so it hasn't moved
 	// Move the middle to the origin, then do what the mesh did: turn around it and go to where it is now.
 	const toNow = shard.model.matrix.clone().multiply(
 		new THREE.Matrix4().makeTranslation(-shard.center.x, -shard.center.y, -shard.center.z)
@@ -245,6 +305,38 @@ function randomDirection(rng) {
 	return new THREE.Vector3(ring * Math.cos(angle), z, ring * Math.sin(angle));
 }
 
-function insideBox(p, min, max) {
-	return p.x >= min.x && p.x <= max.x && p.y >= min.y && p.y <= max.y && p.z >= min.z && p.z <= max.z;
+/**
+ * Which way a face points (length 1), or zero length if it's a sliver with no area.
+ * @param {THREE.Vector3[]} face
+ * @returns {THREE.Vector3}
+ */
+export function faceNormal(face) {
+	// Sum of the triangles' cross products (one alone could be too thin to be exact).
+	const normal = new THREE.Vector3();
+	for (let i = 1; i + 1 < face.length; i++) {
+		const toA = new THREE.Vector3().subVectors(face[i], face[0]);
+		const toB = new THREE.Vector3().subVectors(face[i + 1], face[0]);
+		normal.add(toA.cross(toB));
+	}
+	return normal.lengthSq() < 1e-16 ? normal.set(0, 0, 0) : normal.normalize();
+}
+
+/** Inside a convex solid = behind every one of its faces. */
+function insideConvex(p, faces) {
+	return faces.every((face) => faceNormal(face).dot(new THREE.Vector3().subVectors(p, face[0])) <= 0);
+}
+
+/** Volume of a solid: add up the pyramids from one of its corners to every triangle. */
+function volumeOf(faces) {
+	const tip = faces[0][0];
+	let volume = 0;
+	for (const face of faces) {
+		for (let i = 1; i + 1 < face.length; i++) {
+			const a = new THREE.Vector3().subVectors(face[0], tip);
+			const b = new THREE.Vector3().subVectors(face[i], tip);
+			const c = new THREE.Vector3().subVectors(face[i + 1], tip);
+			volume += a.dot(b.cross(c)) / 6;
+		}
+	}
+	return volume;
 }

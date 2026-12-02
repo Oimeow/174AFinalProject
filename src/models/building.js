@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
-import { boundsOf } from '../systems/fracture.js';
+import { boundsOf, faceNormal, hollowOut } from '../systems/fracture.js';
 import { createRandom } from '../systems/random.js';
 
 const Y_AXIS = new THREE.Vector3(0, 1, 0);
@@ -40,6 +40,8 @@ const DOOR_OUTSET = 0.25;     // the door sticks out a bit more than its frame
 const WOOD = { specular: 0x111111, shininess: 5 };   // faint, wide highlight -> rough
 const METAL = { specular: 0x999999, shininess: 80 }; // bright, tight highlight -> polished
 
+const WALL_THICKNESS = 0.3; // once it breaks and you can see inside. Thick enough to hide the inner half of beams and doors
+
 const TEXTURE_TILE = 2; // one copy of a texture covers 2x2 units (one person tall)
 const PLANK_WIDTHS = [46, 38, 52, 34, 48, 38]; // in pixels, uneven on purpose. Must add up to the texture size (256)
 const STONE_WIDTHS = [84, 62, 110]; // same idea
@@ -65,6 +67,7 @@ export function createCottage(width, depth, height, color, styleRng) {
 	const roofMaterial = new THREE.MeshPhongMaterial({ ...WOOD, color: ROOF_COLOR, map: SHINGLE_TEXTURE });
 
 	const walls = new THREE.Mesh(createTiledBox(width, height, depth), wallMaterial);
+	walls.userData.hollow = WALL_THICKNESS; // looks like a full box, but getSolids() makes it hollow
 	walls.position.y = height / 2; // box is centered on its middle, so lift it by half its height
 	cottage.add(walls);
 
@@ -73,6 +76,7 @@ export function createCottage(width, depth, height, color, styleRng) {
 		createTiledBox(width + 2 * STONE_OUTSET, STONE_HEIGHT, depth + 2 * STONE_OUTSET),
 		new THREE.MeshPhongMaterial({ ...WOOD, color: STONE_COLOR, map: STONE_TEXTURE }) // rough like wood, so the same settings work
 	);
+	base.userData.hollow = STONE_OUTSET; // just the part that's outside the walls
 	base.position.y = STONE_HEIGHT / 2;
 	cottage.add(base);
 
@@ -91,6 +95,7 @@ export function createCottage(width, depth, height, color, styleRng) {
 
 	// The triangles of wall under the roof, at both ends.
 	const gables = new THREE.Mesh(createGables(span, length, height, ridgeHeight), wallMaterial);
+	gables.userData.hollow = WALL_THICKNESS;
 	gables.geometry.rotateY(turn);
 	cottage.add(gables);
 
@@ -132,6 +137,7 @@ export function createTower(width, depth, height, color, styleRng) {
 	const roofMaterial = new THREE.MeshPhongMaterial({ ...METAL, color: color.clone().multiplyScalar(CAP_DARKEN) });
 
 	const walls = part(wallMaterial, width, height, depth);
+	walls.userData.hollow = WALL_THICKNESS;
 	walls.position.y = height / 2;
 	tower.add(walls);
 
@@ -172,13 +178,20 @@ export function setBuildingHighlight(building, on) {
 }
 
 /**
- * The building as a list of convex solids, in its own space, so it can be cut up. Boxes, plus the gables.
+ * The building as a list of convex solids, in its own space, so it can be cut up. Boxes, the gables, and thin panels
+ * for the parts that are hollow (userData.hollow = how thick).
  * A solid is a list of faces, a face is a loop of corners, counterclockwise seen from outside.
  * @param {THREE.Group} building from createCottage() or createTower()
  * @returns {{ mesh: THREE.Mesh, faces: THREE.Vector3[][] }[]} mesh = the part the solid belongs to
  */
 export function getSolids(building) {
 	const solids = [];
+	const addSolid = (mesh, faces) => {
+		const { hollow } = mesh.userData;
+		const parts = hollow ? hollowOut(faces, hollow) : [faces];
+		for (const partFaces of parts) solids.push({ mesh, faces: partFaces });
+	};
+
 	for (const mesh of building.children) {
 		if (!mesh.isMesh) continue;
 		mesh.updateMatrix(); // the part's position/rotation/scale inside the building
@@ -192,14 +205,14 @@ export function getSolids(building) {
 		// Gables list their own faces. Everything else is made of boxes: 4 corners per face, 6 faces per box.
 		const { faces, hiddenFaces } = mesh.geometry.userData;
 		if (faces) {
-			solids.push({ mesh, faces: [...toFaces(faces, true), ...toFaces(hiddenFaces, false)] });
+			addSolid(mesh, [...toFaces(faces, true), ...toFaces(hiddenFaces, false)]);
 			continue;
 		}
 		for (let box = 0; box < position.count; box += 24) { // corner beams are 4 boxes in one geometry
 			const loops = [];
 			// BoxGeometry's corners go in a Z shape (top left, top right, bottom left, bottom right), 0-2-3-1 walks around it.
 			for (let i = box; i < box + 24; i += 4) loops.push([i, i + 2, i + 3, i + 1]);
-			solids.push({ mesh, faces: toFaces(loops, true) });
+			addSolid(mesh, toFaces(loops, true));
 		}
 	}
 	return solids;
@@ -265,15 +278,8 @@ function createShardMesh(pieces, center) {
 
 /** Add a flat face (a loop of corners) as triangles to the lists, with positions relative to center. */
 function addFace(face, center, positions, normals, uvs) {
-	// Which way it faces: sum of the triangles' cross products (one alone could be too thin to be exact).
-	const normal = new THREE.Vector3();
-	for (let i = 1; i + 1 < face.length; i++) {
-		const toA = new THREE.Vector3().subVectors(face[i], face[0]);
-		const toB = new THREE.Vector3().subVectors(face[i + 1], face[0]);
-		normal.add(toA.cross(toB));
-	}
-	if (normal.lengthSq() < 1e-16) return; // a sliver with no area
-	normal.normalize();
+	const normal = faceNormal(face);
+	if (normal.lengthSq() === 0) return; // a sliver with no area
 
 	const hasTexture = face.every((point) => point.uv); // false on cut faces
 	// Triangle fan: corner 0 with every edge after it. Works because faces are convex.
