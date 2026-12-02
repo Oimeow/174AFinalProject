@@ -26,6 +26,8 @@ export class ShardPhysics {
 		this.world = new RAPIER.World({ x: 0, y: -gravity, z: 0 });
 		this.world.timestep = STEP;
 		this.leftover = 0; // time not stepped yet, less than one STEP
+		this.events = new RAPIER.EventQueue(true); // Rapier writes "these two started touching" in here (only for bombs)
+		this.touches = []; // [colliderHandle, colliderHandle] pairs that started touching during the last step()
 
 		// The ground: a flat slab with its top at y = 0 that follows the player around (see movePlayer()), so it never
 		// runs out. Not one giant slab: at 10000 wide, rounding errors let the player sink right through it.
@@ -49,7 +51,7 @@ export class ShardPhysics {
 	 * @param {{ faces: THREE.Vector3[][] }[]} pieces its solids, from getSolids()
 	 */
 	addBuilding(building, pieces) {
-		const standingBody = this.fixedBody(building.model.position, pieces);
+		const standingBody = this.fixedBody(building, pieces);
 		this.buildings.set(building, { standing: null, standingBody, bodies: new Map() });
 	}
 
@@ -85,13 +87,37 @@ export class ShardPhysics {
 				.setLinvel(velocity.x, velocity.y, velocity.z)
 				.setCcdEnabled(true) // small and fast: without this it can skip right through a thin wall in one step
 		);
-		this.world.createCollider(RAPIER.ColliderDesc.ball(radius), body);
+		// COLLISION_EVENTS: tell us when it touches something (see buildingTouching()).
+		this.world.createCollider(RAPIER.ColliderDesc.ball(radius).setActiveEvents(RAPIER.ActiveEvents.COLLISION_EVENTS), body);
 		return body;
 	}
 
+	/**
+	 * Did this ball touch a building (what's standing or its rubble) during the last step()?
+	 * @param {RAPIER.RigidBody} body from addBall()
+	 * @returns {object|null} the building record, or null (nothing, or only the ground/player/another ball)
+	 */
+	buildingTouching(body) {
+		const mine = body.collider(0).handle;
+		for (const [a, b] of this.touches) {
+			if (a !== mine && b !== mine) continue;
+			const other = this.world.getCollider(a === mine ? b : a);
+			const building = other?.parent()?.userData?.building; // building bodies remember their building
+			if (building) return building;
+		}
+		return null;
+	}
+
+	/** Take a body (and its colliders) out of the world. */
+	removeBody(body) {
+		this.world.removeRigidBody(body);
+	}
+
 	/** A body that never moves, made of these pieces (in the building's space), placed where the building is. */
-	fixedBody(origin, pieces) {
-		const body = this.world.createRigidBody(RAPIER.RigidBodyDesc.fixed().setTranslation(origin.x, origin.y, origin.z));
+	fixedBody(building, pieces) {
+		const { x, y, z } = building.model.position;
+		const body = this.world.createRigidBody(RAPIER.RigidBodyDesc.fixed().setTranslation(x, y, z));
+		body.userData = { building }; // so a bomb that hits it knows which building to break
 		this.addPieces(body, pieces, { x: 0, y: 0, z: 0 });
 		return body;
 	}
@@ -120,7 +146,7 @@ export class ShardPhysics {
 		if (standing !== entry.standing) {
 			if (entry.standingBody) this.world.removeRigidBody(entry.standingBody);
 			entry.standingBody = null;
-			if (standing) entry.standingBody = this.fixedBody(origin, standing.pieces);
+			if (standing) entry.standingBody = this.fixedBody(building, standing.pieces);
 			entry.standing = standing;
 			// Shards that settled on the old standing part are asleep and won't notice it changed, so wake them up.
 			for (const body of entry.bodies.values()) body.wakeUp();
@@ -140,6 +166,7 @@ export class ShardPhysics {
 			// Pieces were saved where they were when the shard was made, around shard.center. The body's middle is that center.
 			if (this.addPieces(body, shard.pieces, shard.center) > 0) {
 				entry.bodies.set(shard, body);
+				body.userData = { building }; // rubble counts as the building too, for bombs
 				if (blast) {
 					const away = position.clone().sub(blast.center); // from the hit to the shard's middle
 					const speed = blast.speed * Math.max(0, 1 - away.length() / blast.reach);
@@ -187,8 +214,12 @@ export class ShardPhysics {
 	 */
 	step(dt) {
 		this.leftover = Math.min(this.leftover + dt, MAX_STEPS * STEP);
+		this.touches = [];
 		while (this.leftover >= STEP) {
-			this.world.step();
+			this.world.step(this.events);
+			this.events.drainCollisionEvents((a, b, started) => {
+				if (started) this.touches.push([a, b]); // only new touches, not "stopped touching"
+			});
 			this.leftover -= STEP;
 		}
 
@@ -207,6 +238,7 @@ export class ShardPhysics {
 	/** Free Rapier's memory (it isn't garbage collected). */
 	free() {
 		this.world.free();
+		this.events.free();
 		this.buildings.clear();
 	}
 }

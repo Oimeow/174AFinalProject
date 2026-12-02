@@ -7,7 +7,7 @@ import {
 	CITY_NOISE_SCALE, CITY_EMPTY_BELOW, CITY_FULL_ABOVE,
 	MAX_BUILDINGS_PER_CHUNK, BUILDING_GAP, TOWER_CHANCE, COTTAGE, TOWER,
 	TARGET_RANGE, MIN_REACH, MAX_REACH, WEAK_SHARD_VOLUME, STRONG_SHARD_VOLUME, MIN_SHARDS, MAX_SHARDS, CLICK_STRENGTH, MAX_BLAST_SPEED,
-	THROW_SPEED, BOMB_RADIUS,
+	THROW_SPEED, BOMB_RADIUS, BOMB_STRENGTH,
 } from '../constants.js';
 import { breakShards, pickShardSeeds, pickShellSeeds, piecesInReach, volumeInReach } from '../systems/fracture.js';
 import { SimplexNoise } from 'three/examples/jsm/math/SimplexNoise.js';
@@ -400,12 +400,30 @@ export class SurfaceWorld {
 		this.bombs.push({ mesh, body });
 	}
 
-	/** Put each bomb's mesh where its body is. */
+	/** Blow up the bombs that hit a building since last frame, and move the rest's meshes to where their bodies are. */
 	updateBombs() {
-		for (const { mesh, body } of this.bombs) {
-			const p = body.translation();
-			mesh.position.set(p.x, p.y, p.z);
-		}
+		// Find every bomb's building first: an explosion rebuilds that building's physics, which could mess up the
+		// lookup for a second bomb that hit it in the same frame.
+		const hits = this.bombs.map((bomb) => this.physics.buildingTouching(bomb.body));
+		this.bombs = this.bombs.filter((bomb, i) => {
+			if (hits[i]) {
+				this.explode(bomb, hits[i]);
+				return false; // gone
+			}
+			const p = bomb.body.translation();
+			bomb.mesh.position.set(p.x, p.y, p.z);
+			return true;
+		});
+	}
+
+	/** The bomb is gone, and the building breaks right where it was. */
+	explode(bomb, building) {
+		const p = bomb.body.translation();
+		this.scene.remove(bomb.mesh);
+		bomb.mesh.geometry.dispose();
+		bomb.mesh.material.dispose();
+		this.physics.removeBody(bomb.body); // before shatter(), so new shards don't start out stuck on it
+		this.shatter(building, new THREE.Vector3(p.x, p.y, p.z), BOMB_STRENGTH);
 	}
 
 	/**

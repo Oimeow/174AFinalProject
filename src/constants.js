@@ -50,3 +50,4 @@ export const CLICK_STRENGTH = 0.5;       // strength of a click, 0..1
 // bombs
 export const THROW_SPEED = 20;           // units/s a bomb leaves your hand at, toward where you're looking
 export const BOMB_RADIUS = 0.2;          // size of the ball
+export const BOMB_STRENGTH = 0.5;        // how hard a bomb hits, 0..1 (same scale as CLICK_STRENGTH)
