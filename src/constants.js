@@ -8,6 +8,11 @@
 // movement
 export const EYE_HEIGHT = 1.85;          // eyes sit just below the top of the head
 export const WALK_SPEED = 5;             // units/s (~2.5 body lengths per second ? )
+export const SPRINT_SPEED = 15;          // units/s while holding shift
+export const FOV = 75;                   // camera's field of view, degrees (top to bottom)
+export const SPRINT_FOV = 100;            // ...while sprinting: wider feels faster
+export const FOV_EASE = 8;               // how quickly the view widens/narrows (bigger = snappier)
+export const JUMP_SPEED = 5;             // units/s upward when you jump, same on every planet (at 5 gravity: ~2.5 high)
 export const MOUSE_SENSITIVITY = 0.002;  // radians of turn per pixel of mouse movement (approx, seems like it works well)
 
 // world chunks

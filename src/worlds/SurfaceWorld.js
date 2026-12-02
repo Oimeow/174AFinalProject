@@ -2,7 +2,7 @@
 
 import * as THREE from 'three';
 import {
-	EYE_HEIGHT, WALK_SPEED, MOUSE_SENSITIVITY,
+	EYE_HEIGHT, WALK_SPEED, SPRINT_SPEED, FOV, SPRINT_FOV, FOV_EASE, JUMP_SPEED, MOUSE_SENSITIVITY,
 	CHUNK_SIZE, VIEW_DISTANCE, CHUNK_MARGIN,
 	CITY_NOISE_SCALE, CITY_EMPTY_BELOW, CITY_FULL_ABOVE,
 	MAX_BUILDINGS_PER_CHUNK, BUILDING_GAP, TOWER_CHANCE, COTTAGE, TOWER,
@@ -43,7 +43,7 @@ const DEFAULT_PARAMS = {
 		0x72879c, // blue steel
 		0xb3b8bc, // aluminum
 	],
-	gravity: 9.8, // units/s^2
+	gravity: 5, // units/s^2 (Earth is 9.8, lower is floatier: higher jumps, slower falling shards)
 	seed: 1, // same seed -> same building layout
 	name: 'PLANET', // shown in the HUD
 };
@@ -59,12 +59,13 @@ export class SurfaceWorld {
 		this.renderer = renderer;
 		this.hud = hud;
 		this.scene = new THREE.Scene();
-		this.camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+		this.camera = new THREE.PerspectiveCamera(FOV, window.innerWidth / window.innerHeight, 0.1, 1000);
 
 		this.yaw = 0;   // turn left/right, radians around world Y
 		this.pitch = 0; // look up/down, radians around the camera's X
 
 		this.keys = new Set(); // codes of keys currently held down, e.g. 'KeyW'
+		this.upSpeed = 0; // units/s, positive = going up (jumping), negative = falling back down
 
 		// Loaded chunks, keyed by chunkKey(cx, cz). Each is { cx, cz, buildings }, where buildings holds
 		// { model, x, z, width, depth, height }. x/z is the footprint center on the ground, numbers are kept
@@ -135,6 +136,7 @@ export class SurfaceWorld {
 		this.inTalkZone = false;
 
 		this.camera.position.set(0, EYE_HEIGHT, 0); //set start position as center of map, no need to change later
+		this.upSpeed = 0; // start on the ground, not mid-jump
 
 		this.yaw = 0;
 		this.pitch = 0;
@@ -289,10 +291,33 @@ export class SurfaceWorld {
 		if (this.keys.has('KeyA')) move.x -= 1;
 		if (this.keys.has('KeyD')) move.x += 1;
 
-		if (move.lengthSq() > 0 && !this.hud.isDialogOpen) { // no walking while the dialog is up
+		const moving = move.lengthSq() > 0 && !this.hud.isDialogOpen; // no walking while the dialog is up
+		const sprinting = moving && (this.keys.has('ShiftLeft') || this.keys.has('ShiftRight'));
+		if (moving) {
 			move.normalize(); // so diagonals aren't faster
 			move.applyAxisAngle(Y_AXIS, this.yaw); // rotate into world space to match where you're facing
-			this.camera.position.addScaledVector(move, WALK_SPEED * dt);
+			this.camera.position.addScaledVector(move, (sprinting ? SPRINT_SPEED : WALK_SPEED) * dt);
+		}
+
+		// Jumping: space gives you an upward speed, the planet's gravity takes it away, until you're back on the ground.
+		// Same JUMP_SPEED everywhere, so low gravity planets send you higher (height = JUMP_SPEED^2 / (2 * gravity)).
+		const onGround = this.camera.position.y <= EYE_HEIGHT;
+		if (onGround && this.keys.has('Space') && !this.hud.isDialogOpen) this.upSpeed = JUMP_SPEED;
+		if (!onGround || this.upSpeed > 0) {
+			this.upSpeed -= this.planet.gravity * dt; // gravity changes the speed...
+			this.camera.position.y += this.upSpeed * dt; // ...and the speed changes the height
+			if (this.camera.position.y <= EYE_HEIGHT) { // landed (or went a bit into the ground this frame)
+				this.camera.position.y = EYE_HEIGHT;
+				this.upSpeed = 0;
+			}
+		}
+
+		// Sprinting widens the view. It slides there a bit each frame instead of jumping (1 - e^(-k*dt) is the same
+		// slide no matter the frame rate).
+		const fov = sprinting ? SPRINT_FOV : FOV;
+		if (Math.abs(this.camera.fov - fov) > 0.01) {
+			this.camera.fov += (fov - this.camera.fov) * (1 - Math.exp(-FOV_EASE * dt));
+			this.camera.updateProjectionMatrix();
 		}
 
 		this.updateChunks();
