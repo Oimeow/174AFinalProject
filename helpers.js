@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { Star, Planet } from './src/spaceObjects';
 
 /**
  * Generate a homogeneous translation matrix
@@ -191,6 +192,119 @@ export function listCollidingPlanets(cameraSphere, planetsList) {
 }
 
 /**
+ * Save the state of the current space and the player's current position. This will be restored later.
+ * 
+ * @param {THREE.Scene} space the THREE.Scene object containing stars and planets, as returned by space.randomGenerateSpace()
+ * @param {THREE.Camera} camera the camera
+ */
+export function saveSpaceState(space, camera) {
+	window.localStorage.setItem("star", JSON.stringify({
+		"radius": space.star.radius,
+		"color" : space.star.mesh.material.color,
+		"mass"	: space.star.mass
+	}));
+
+	let savedPlanets = [];
+	for (let planet of space.planets) {
+		savedPlanets.push(
+			{
+				"radius": planet.radius,
+				"color": planet.mesh.material.color,
+				"orbitRadius": planet.orbitRadius,
+				"omega": planet.omega,
+				"angle": planet.angle,
+				"position": planet.obj.position
+			});
+		
+	}
+	window.localStorage.setItem("planets", JSON.stringify(savedPlanets));
+
+	let dir = new THREE.Vector3();
+	camera.getWorldDirection(dir);
+	window.localStorage.setItem("cameraPos", 
+		JSON.stringify(
+		{	"x": camera.position.x,
+			"y": camera.position.y,
+			"z": camera.position.z,
+			"dir": dir
+		})
+	)
+}
+
+/**
+ * Restore the space's state and player's position in space, then delete the stored data. 
+ * 
+ * This can be safely called without checking conditions.
+ * 
+ * @param {THREE.Scene} space the THREE.Scene object containing stars and planets, as returned by space.randomGenerateSpace()
+ * @param {THREE.Camera} camera the camera
+ */
+export function restoreSpaceState(space, camera) {
+
+	// parse from localStorage
+	let savedPlanets = JSON.parse(window.localStorage.getItem("planets"));
+	let savedStar = JSON.parse(window.localStorage.getItem("star"));
+	let savedCameraPos = JSON.parse(window.localStorage.getItem("cameraPos"));
+	
+	// if something doesn't check out, stop work
+	if (!(savedPlanets && savedCameraPos)) {
+		console.log("restoreSpaceState: conditions not met for restoration");
+		return;
+	}
+	
+	// rehydrate planets and stars
+	let rehydratedPlanets = [];
+	for (let i = 0; i < savedPlanets.length; i++) {
+		let rehydratedPlanet = new Planet({						// taken from space.js
+				radius: Number(savedPlanets[i].radius),
+				color: new THREE.Color().setHex(savedPlanets[i].color),
+				orbitRadius: Number(savedPlanets[i].orbitRadius),
+				omega: Number(savedPlanets[i].omega),
+				initialAngle: Number(savedPlanets[i].angle)
+			});
+			
+		rehydratedPlanet.updatePosition();
+		rehydratedPlanets.push(rehydratedPlanet);
+
+	}
+	let rehydratedStar = new Star({	// this ultimately should have no effect, as all space objects use the same star
+		radius: Number(savedStar.radius),
+		color: new THREE.Color().setHex(savedStar.color),
+		mass: Number(savedStar.mass)
+	});
+
+	// overwrite existing planet and star values
+	space.planets = rehydratedPlanets;
+	space.star = rehydratedStar;
+
+	// add objects, overwriting the existing group
+	space.objs = new THREE.Group();
+	space.objs.add(rehydratedStar.obj);	// add star as object
+
+	// add planets (and trails) as objects
+	for (let i = 0; i < rehydratedPlanets.length; i++) {
+		space.objs.add(rehydratedPlanets[i].obj);
+
+		if (rehydratedPlanets[i].trail !== null) {
+            space.objs.add(rehydratedPlanets[i].trail.line);
+        }
+	}
+
+	// restore camera position
+	camera.position.x = savedCameraPos["x"];
+	camera.position.y = savedCameraPos["y"];
+	camera.position.z = savedCameraPos["z"];
+	camera.lookAt(	savedCameraPos["x"] + savedCameraPos["dir"]["x"], 
+					savedCameraPos["y"] + savedCameraPos["dir"]["y"], 
+					savedCameraPos["z"] + savedCameraPos["dir"]["z"])
+
+	window.localStorage.removeItem("cameraPos");
+	window.localStorage.removeItem("star");
+	window.localStorage.removeItem("planets");
+	console.log("restoreSpaceState: localStorage cleared");
+}
+
+/**
  * Transition camera from space to the surface of the world
  * 
  * This effect is achieved by repeatedly calling this function, 
@@ -200,19 +314,20 @@ export function listCollidingPlanets(cameraSphere, planetsList) {
  * Note that this is non-conditional, i.e. repeatedly calling this function will always cause a page load, even if the camera and planet don't fulfill
  * expected conditions
  * 
+ * @param {THREE.Scene} space the THREE.Scene object containing stars and planets, as returned by space.randomGenerateSpace()
  * @param {THREE.Camera} camera the camera
+ * @param {THREE.Mesh} cameraSphere the camera sphere mesh
  * @param {number} dt delta time in seconds
  * @param {number} fadeTime the amount of time, in seconds, that the fade takes; default to 2.0 seconds
  * @param {string} targetPage the page to change to; defaults to ./surface.html
  */
-export async function transitionToSurface(cameraSphere, dt, fadeTime = 2.0, targetPage = './surface.html') {
+export function transitionToSurface(space, camera, cameraSphere, dt, fadeTime = 2.0, targetPage = './surface.html') {
 	if (cameraSphere.material.opacity < 1.0) {
 		cameraSphere.material.opacity += dt / fadeTime;
 	}
 
-	else {
+	else if (!window.localStorage.getItem("cameraPos")) { // if we don't have a stored save, save and navigate
+		saveSpaceState(space, camera);
 		navigation.navigate(targetPage);	// we can't do speculation rules for non-chromium browsers
 	}
 }
-
-// TODO add a function to transition from surface to world

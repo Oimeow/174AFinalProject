@@ -42,7 +42,10 @@ function start() {
 	scene.add(light);
 
 	space = SPACE.randomGenerateSpace(8);
+
+	helper.restoreSpaceState(space, camera);	// save state management
 	scene.add(space.objs);
+
 }
 
 const moveSpeed = 50;
@@ -74,12 +77,11 @@ function animate() {
 	// transition to surface if colliding with a planet
 	let collidingPlanetsList = helper.listCollidingPlanets(cameraSphere, space.planets);
 	if (collidingPlanetsList.length > 0) {
-		helper.transitionToSurface(cameraSphere, dt);
+		helper.transitionToSurface(space, camera, cameraSphere, dt);
 	}
 	else {
 		cameraSphere.material.opacity = 0.0;	
 	}
-
 
 	renderer.render( scene, camera );
 
