@@ -19,6 +19,7 @@ function createNewState() {
 		inventory: [],       // RAM collected from tasks: { gb, planet } each
 		task: null,          // the one task you're on: { type, goal, reward, progress, ... }, see systems/tasks.js
 		surfaceProgress: {}, // per planet seed: { done, failed } = tasks finished there, and why the last one failed (or null)
+		destroyed: {},       // per planet seed: ["cx,cz,index", ...] = buildings knocked down for good, see systems/ruins.js
 	};
 }
 

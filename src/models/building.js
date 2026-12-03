@@ -356,6 +356,46 @@ function materialsOf(mesh) {
 	return [mesh.material].flat();
 }
 
+// ---- rubble (a building knocked down on an earlier visit) ----
+const RUBBLE_HEIGHT = 0.4;      // tallest piece. Under STEP_HEIGHT, so you walk right over the pile (it has no collision)
+const RUBBLE_PER_AREA = 1 / 3;  // pieces per square unit of footprint
+const RUBBLE_MAX_PIECES = 40;
+const RUBBLE_DARK_SHARE = 0.4;  // share of pieces in the darker color (burnt, dirty)
+const RUBBLE_DARKEN = 0.55;
+const SLAB_HEIGHT = 0.06;       // the flat foundation left under the pile
+
+/**
+ * A low pile of broken pieces where a building used to stand, in its colors.
+ * All pieces get merged into 2 meshes (normal color, dark), so a pile costs 2 draw calls no matter how many pieces.
+ * @param {number} width footprint, same as the building's
+ * @param {number} depth
+ * @param {THREE.Color} color the building's wall color
+ * @param {() => number} rng seeded, so the pile looks the same every time it loads
+ * @returns {THREE.Group}
+ */
+export function createRubble(width, depth, color, rng) {
+	const light = [];
+	const dark = [BOX.clone().scale(width, SLAB_HEIGHT, depth).translate(0, SLAB_HEIGHT / 2, 0)]; // foundation slab
+	const count = Math.min(RUBBLE_MAX_PIECES, Math.round(width * depth * RUBBLE_PER_AREA));
+	for (let i = 0; i < count; i++) {
+		const size = new THREE.Vector3(0.4 + rng() * 0.9, 0.1 + rng() * (RUBBLE_HEIGHT - 0.1), 0.4 + rng() * 0.9);
+		const spot = new THREE.Vector3((rng() - 0.5) * width, size.y / 2, (rng() - 0.5) * depth);
+		const turn = new THREE.Quaternion().setFromAxisAngle(Y_AXIS, rng() * Math.PI); // only around y: tilting would poke higher
+		const piece = BOX.clone().applyMatrix4(new THREE.Matrix4().compose(spot, turn, size));
+		(rng() < RUBBLE_DARK_SHARE ? dark : light).push(piece);
+	}
+
+	const rubble = new THREE.Group();
+	for (const [pieces, shade] of [[light, 1], [dark, RUBBLE_DARKEN]]) {
+		if (pieces.length === 0) continue;
+		const geometry = mergeGeometries(pieces);
+		pieces.forEach((piece) => piece.dispose()); // copied into the merged one
+		const material = new THREE.MeshPhongMaterial({ ...WOOD, color: color.clone().multiplyScalar(shade) });
+		rubble.add(new THREE.Mesh(geometry, material));
+	}
+	return rubble;
+}
+
 /**
  * Free a building's GPU memory: materials, plus any geometry that's its own (cottage walls, roof, shards).
  * The box geometry and textures are shared by every building, so they stay (material.dispose() leaves textures alone).

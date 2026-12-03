@@ -23,8 +23,9 @@ import {
 	needsOf, markerTargetOf,
 } from '../systems/tasks.js';
 import { createNpc, TALK_RADIUS } from '../models/npc.js';
-import { createCottage, createTower, disposeBuilding, getSolids, setBuildingHighlight, setBuildingTint, showShards } from '../models/building.js';
+import { createCottage, createTower, disposeBuilding, getSolids, setBuildingHighlight, setBuildingTint, showShards, createRubble } from '../models/building.js';
 import { createBeam } from '../models/marker.js';
+import { addRuin, isRuined } from '../systems/ruins.js';
 
 const Y_AXIS = new THREE.Vector3(0, 1, 0);
 const MAX_PITCH = Math.PI / 2 - 0.01; // slightly less than straight up/down so the view can't flip over
@@ -174,7 +175,6 @@ export class SurfaceWorld {
 		// .random() we hand it, so seeding that with the planet seed gives every planet its own city map.
 		this.cityNoise = new SimplexNoise({ random: createRandom(planet.seed) });
 		this.hillNoise = new SimplexNoise({ random: createRandom(planet.seed + 1) }); // its own, so hills don't follow cities
-
 		this.npc = createNpc();
 		this.npc.position.copy(NPC_POSITION);
 		this.npc.rotation.y = Math.atan2(-NPC_POSITION.x, -NPC_POSITION.z); // turn to face the spawn point (origin)
@@ -352,17 +352,15 @@ export class SurfaceWorld {
 	}
 
 	/**
-	 * Build one chunk's buildings. Its random generator is seeded from the planet seed + the chunk's coords,
-	 * so a chunk always comes out the same, no matter what order chunks load in.
+	 * Where one chunk's buildings go and how big they are: numbers only, no meshes, so it's cheap enough to run for
+	 * chunks that aren't loaded (the town finder counts buildings with it). Seeded from the planet seed + the chunk's
+	 * coords, so a chunk always comes out the same, no matter what order chunks load in.
 	 * @param {number} cx chunk column
 	 * @param {number} cz chunk row
+	 * @returns {{ isTower: boolean, x: number, z: number, width: number, depth: number, height: number }[]}
 	 */
-	loadChunk(cx, cz) {
-		const seed = chunkSeed(this.planet.seed, cx, cz);
-		const layoutRng = createRandom(seed); // where buildings go and how big (Rng = random number generator)
-		// Looks (roof details etc.) get their own stream. If they drew from layoutRng, every style draw would shift
-		// the numbers the *next* building gets, so tweaking how buildings look would move the whole city around.
-		const styleRng = createRandom(seed + 1);
+	chunkLayout(cx, cz) {
+		const layoutRng = createRandom(chunkSeed(this.planet.seed, cx, cz)); // Rng = random number generator
 		const between = (min, max) => min + layoutRng() * (max - min); // random number in [min, max)
 
 		// This chunk's square of ground, shrunk by the margin on every side so no building pokes into a neighbor.
@@ -372,12 +370,11 @@ export class SurfaceWorld {
 
 		// How many buildings this chunk gets, from the city density at its center.
 		const centerDensity = this.cityDensity((cx + 0.5) * CHUNK_SIZE, (cz + 0.5) * CHUNK_SIZE);
-		const buildingCount = Math.round(centerDensity * MAX_BUILDINGS_PER_CHUNK);
+		const buildingCount = this.chunkBuildingCount(cx, cz);
 
-		const chunk = { cx, cz, buildings: [], terrain: this.buildTerrain(cx, cz) };
-
+		const layout = [];
 		// Cap the attempts so a crowded chunk can't loop forever if spots keep getting rejected.
-		for (let attempt = 0; attempt < buildingCount * 10 && chunk.buildings.length < buildingCount; attempt++) {
+		for (let attempt = 0; attempt < buildingCount * 10 && layout.length < buildingCount; attempt++) {
 			// Mostly cottages. Squaring the density keeps towers downtown: half density is only a quarter of the chance.
 			const isTower = layoutRng() < TOWER_CHANCE * centerDensity ** 2;
 			const size = isTower ? TOWER : COTTAGE;
@@ -403,12 +400,34 @@ export class SurfaceWorld {
 
 			// Too close to a building already in this chunk? Two boxes are apart if they're apart along x OR along z,
 			// so they clash only when both are too close. (Other chunks can't clash, CHUNK_MARGIN keeps them apart.)
-			const clashes = chunk.buildings.some((other) =>
+			const clashes = layout.some((other) =>
 				Math.abs(x - other.x) < (width + other.width) / 2 + BUILDING_GAP &&
 				Math.abs(z - other.z) < (depth + other.depth) / 2 + BUILDING_GAP
 			);
 			if (clashes) continue;
+			layout.push({ isTower, x, z, width, depth, height });
+		}
+		return layout;
+	}
 
+	/** @returns {number} how many buildings a chunk tries to fit, from the city density at its center */
+	chunkBuildingCount(cx, cz) {
+		return Math.round(this.cityDensity((cx + 0.5) * CHUNK_SIZE, (cz + 0.5) * CHUNK_SIZE) * MAX_BUILDINGS_PER_CHUNK);
+	}
+
+	/**
+	 * Build one chunk: its ground, and a model for each building in chunkLayout().
+	 * @param {number} cx chunk column
+	 * @param {number} cz chunk row
+	 */
+	loadChunk(cx, cz) {
+		const seed = chunkSeed(this.planet.seed, cx, cz);
+		// Looks (roof details etc.) get their own stream, separate from the layout's. If they drew from the same one,
+		// every style draw would shift the numbers the *next* building gets, so tweaking looks would move the whole city.
+		const styleRng = createRandom(seed + 1);
+		const chunk = { cx, cz, buildings: [], terrain: this.buildTerrain(cx, cz) };
+
+		for (const { isTower, x, z, width, depth, height } of this.chunkLayout(cx, cz)) {
 			// Pick one palette color. random * length gives 0..2.99, floor makes it a whole index 0..2, each equally likely.
 			const palette = isTower ? this.planet.towerColors : this.planet.cottageColors;
 			const color = new THREE.Color(palette[Math.floor(styleRng() * palette.length)]);
@@ -416,12 +435,25 @@ export class SurfaceWorld {
 				? createTower(width, depth, height, color, styleRng)
 				: createCottage(width, depth, height, color, styleRng);
 			model.position.set(x, this.floorHeight(x, z, width, depth), z); // the model's feet are at its y = 0
-			this.scene.add(model);
 			// kind: for "towers only" tasks. cx, cz, index: which building this is, so a task can find it again after the
 			// chunk unloads and comes back (same seed -> same buildings in the same order).
 			const building = { model, kind: isTower ? 'tower' : 'cottage', cx, cz, index: chunk.buildings.length, x, z, width, depth, height };
-			model.userData.building = building; // so a raycast hit on the model can find its record (same idea as the NPC's talkZone)
 			chunk.buildings.push(building);
+
+			// Knocked down on an earlier visit: rubble instead. The building was still made above, so styleRng moved on
+			// the same as always and the buildings after this one look the same as before.
+			if (isRuined(this.state, this.planet.seed, building)) {
+				disposeBuilding(model);
+				building.model = createRubble(width, depth, color, createRandom(chunkSeed(seed, building.index, 1)));
+				building.model.position.copy(model.position);
+				building.ruined = true; // no collision, can't be aimed at, bombed, hooked or picked for a task
+				building.damage = 1;
+				this.scene.add(building.model);
+				continue;
+			}
+
+			this.scene.add(model);
+			model.userData.building = building; // so a raycast hit on the model can find its record (same idea as the NPC's talkZone)
 			this.physics.addBuilding(building, getSolids(model)); // so you can't walk through it
 		}
 
@@ -638,7 +670,7 @@ export class SurfaceWorld {
 		// Every loaded building's model, to test the ray against.
 		const models = [];
 		for (const chunk of this.chunks.values()) {
-			for (const building of chunk.buildings) models.push(building.model);
+			for (const building of chunk.buildings) if (!building.ruined) models.push(building.model); // rubble isn't a target
 		}
 
 		this.raycaster.setFromCamera(SCREEN_CENTER, this.camera); // ray starts at the camera, points through the crosshair
@@ -757,6 +789,7 @@ export class SurfaceWorld {
 		const box = new THREE.Box3();
 		for (const chunk of this.chunks.values()) {
 			for (const b of chunk.buildings) {
+				if (b.ruined) continue; // already rubble
 				const floor = b.model.position.y;
 				box.min.set(b.x - b.width / 2, floor, b.z - b.depth / 2);
 				box.max.set(b.x + b.width / 2, floor + b.height, b.z + b.depth / 2);
@@ -799,8 +832,9 @@ export class SurfaceWorld {
 		updateDamage(building); // once per hit, remembered on the building
 		const seed = this.planet.seed;
 		let failed = taskBuildingDamaged(this.state, building, damageOf(building), seed); // clean job: was it a neighbor?
-		if (!failed && !wasDestroyed && isDestroyed(building)) { // this hit knocked it down: counts once, never again
-			failed = taskBuildingDestroyed(this.state, building, seed);
+		if (!wasDestroyed && isDestroyed(building)) { // this hit knocked it down: counts once, never again
+			addRuin(this.state, seed, building); // stays knocked down: comes back as rubble next time its chunk loads
+			if (!failed) failed = taskBuildingDestroyed(this.state, building, seed);
 		}
 		if (failed || this.state.task) this.showTask(failed); // progress or a fail changed the goal line
 
@@ -939,7 +973,7 @@ export class SurfaceWorld {
 		const list = [];
 		for (const chunk of this.chunks.values()) {
 			for (const b of chunk.buildings) {
-				if (b === building) continue;
+				if (b === building || b.ruined) continue; // rubble has nothing left to protect
 				const gapX = Math.abs(b.x - building.x) - (b.width + building.width) / 2;
 				const gapZ = Math.abs(b.z - building.z) - (b.depth + building.depth) / 2;
 				if (Math.max(gapX, gapZ) <= NEIGHBOR_GAP) list.push(b);
