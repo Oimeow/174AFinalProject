@@ -1,11 +1,12 @@
 import * as THREE from 'three';
 import * as SPACE from './space.js';
+import * as SHIP from './ship.js';
 import { PointerLockControls } from 'three/examples/jsm/controls/PointerLockControls.js';
 import * as helper from '../helpers.js';
 
 const clock = new THREE.Clock();
 const scene = new THREE.Scene();
-const camera = new THREE.PerspectiveCamera( 75, window.innerWidth / window.innerHeight, 0.1, 10_000 );
+const camera = new THREE.PerspectiveCamera( 100, window.innerWidth / window.innerHeight, 0.1, 10_000 );
 scene.add(camera); // need this to make transitionToSurface sane
 
 const renderer = new THREE.WebGLRenderer();
@@ -17,6 +18,14 @@ const keys = {};
 const controls = new PointerLockControls(camera, document.body);
 document.addEventListener('keydown', (e) => {
 	keys[e.code] = true;
+
+	if (e.code === 'KeyF' && !e.repeat && controls.isLocked) {
+        throwObject();
+    }
+
+	if (e.code === 'KeyP' && !e.repeat && controls.isLocked) {
+		toggleOrbitingPause();
+	}
 });
 document.addEventListener('keyup', (e) => {
 	keys[e.code] = false;
@@ -27,12 +36,13 @@ let space;
 
 // variables for using transitionToSurface
 let cameraSphere = helper.createCameraSphere(camera);
+let ship;
 
 camera.position.z = 5;
 camera.position.y = 1;
 
 function start() {
-	camera.position.set(0, 5, 140); // Where the camera is.
+	camera.position.set(0, 5, 300); // Where the camera is.
 
 	const light = new THREE.PointLight(0xffffff, 1_000, 0, 1);  // falls off like 1/r
 	const ambient = new THREE.AmbientLight(0xffffff, 0.2);
@@ -41,40 +51,59 @@ function start() {
 	scene.add(ambient);
 	scene.add(light);
 
+	ship = new SHIP.Ship({
+		thrust: 20, mass: 1, turnRate: 1.5, drag: 0
+	});
+	ship.obj.position.set(20,0,100);
 	space = SPACE.randomGenerateSpace(8);
+
+
+	helper.restoreSpaceState(space, ship);	// save state management
+
 	scene.add(space.objs);
+	scene.add(ship.obj);
 }
 
-const moveSpeed = 50;
-function moveCamera(dt) {
-	const speed = moveSpeed * dt;
-
-	if (keys['KeyW']) controls.moveForward(speed);
-	if (keys['KeyS']) controls.moveForward(-speed);
-
-	if (keys['KeyA']) controls.moveRight(-speed);
-	if (keys['KeyD']) controls.moveRight(speed);
-
-	if (keys['Space']) camera.position.y += speed;
-	if (keys['ShiftLeft']) camera.position.y -= speed;
+let orbitingEnabled = true;
+function toggleOrbitingPause() {
+	orbitingEnabled = !orbitingEnabled;
 }
 
 start();
 
 function animate() {
-
-	controls.update(); // This will update the camera position and target based on the user input.
-
 	const dt = clock.getDelta();  // delta time
 
-	if (controls.isLocked)  { moveCamera(dt); }
+	if (orbitingEnabled) { SPACE.updateSpace(space, dt); }
 
-	SPACE.updateSpace(space, dt);
+	// ship cam logic
+	ship.update(dt);
+	ship.updateCamera(camera, dt);
 
-	helper.transitionToSurface(cameraSphere, dt);
+	// transition to surface if colliding with a planet
+	let collidingPlanetsList = helper.listCollidingPlanets(ship.mesh, space.planets);
+	let isCollidingWithSun = helper.isColliding(ship.mesh, space.star.obj);
+	let red = new THREE.Color(1, 0, 0);
+	if (collidingPlanetsList.length > 0) {
+		helper.transitionToSurface(space, ship, cameraSphere, dt);
+	}
+	// kill the game if the player does an Icarus
+	else if (isCollidingWithSun && !(cameraSphere.material.color.equals(red))) {
+		cameraSphere.material.opacity = 1.0;
+		cameraSphere.material.color = red;
+		window.localStorage.clear();
+		window.navigation.reload();
+		
+		window.open("https://en.wikipedia.org/wiki/Icarus#:~:text=Icarus%20ignored%20Daedalus%27%20instructions%20not%20to%20fly%20too%20close%20to%20the%20Sun%2C%20causing%20the%20beeswax%20in%20his%20wings%20to%20melt%2E%20Icarus%20fell%20from%20the%20sky%2C%20plunged%20into%20the%20sea%2C%20and%20drowned%2E");
+	}
+	// don't influence view otherwise
+	else {
+		cameraSphere.material.opacity = 0.0;	
+	}
+
+
 
 	renderer.render( scene, camera );
-
 }
 
 window.addEventListener('resize', () => {

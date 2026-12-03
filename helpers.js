@@ -1,4 +1,6 @@
 import * as THREE from 'three';
+import { Star, Planet } from './src/spaceObjects';
+import { Ship } from './src/ship';
 
 /**
  * Generate a homogeneous translation matrix
@@ -156,7 +158,7 @@ export function isColliding(object1, object2) {
  * @returns a THREE sphere mesh
  */
 export function createCameraSphere(camera) {
-	let SphereGeometry = new THREE.SphereGeometry(2, 4, 4);
+	let SphereGeometry = new THREE.SphereGeometry(2, 16, 16);
 	let SphereMaterial = new THREE.MeshBasicMaterial({
 		color: 0xFFFFFF, transparent: true,
 		opacity: 0.0,
@@ -168,6 +170,138 @@ export function createCameraSphere(camera) {
 	return fadeSphere;
 }
 
+/**
+ * Returns a list of planets whose atmosphere is colliding with the camera's sphere, as determined by isColliding
+ * 
+ * We do not cconsider collisions with stars in this function.
+ * 
+ * @param {THREE.Mesh} cameraSphere the sphere mesh associated with the camera
+ * @param {Planet[]} planetsList a list of planets, as provided by space.planets
+ * 
+ * @returns {Planet[]} a list of planets in which we collide
+ */
+export function listCollidingPlanets(cameraSphere, planetsList) {
+	let collidingList = [];
+
+	for (let planet of planetsList) {
+		if (isColliding(planet.atmosphere, cameraSphere)) {
+			collidingList.push(planet);
+		}		
+	}
+
+	return collidingList;
+}
+
+/**
+ * Save the state of the current space and the player's current position. This will be restored later.
+ * 
+ * @param {THREE.Scene} space the THREE.Scene object containing stars and planets, as returned by space.randomGenerateSpace()
+ * @param {Ship} ship the ship
+ */
+export function saveSpaceState(space, ship) {
+	window.localStorage.setItem("star", JSON.stringify({
+		"radius": space.star.radius,
+		"color" : space.star.mesh.material.color,
+		"mass"	: space.star.mass
+	}));
+
+	let savedPlanets = [];
+	for (let planet of space.planets) {
+		savedPlanets.push(
+			{
+				"radius": planet.radius,
+				"color": planet.mesh.material.color,
+				"orbitRadius": planet.orbitRadius,
+				"omega": planet.omega,
+				"angle": planet.angle,
+				"position": planet.obj.position, 
+				"mass" : planet.mass
+			});
+		
+	}
+	window.localStorage.setItem("planets", JSON.stringify(savedPlanets));
+
+	let dir = ship.getForward();
+	window.localStorage.setItem("shipPos", JSON.stringify(
+		{	"x": ship.obj.position.x,
+			"y": ship.obj.position.y,
+			"z": ship.obj.position.z,
+			"dir": dir
+		}))
+}
+
+/**
+ * Restore the space's state and player's position in space, then delete the stored data. 
+ * 
+ * This can be safely called without checking conditions.
+ * 
+ * @param {THREE.Scene} space the THREE.Scene object containing stars and planets, as returned by space.randomGenerateSpace()
+ * @param {Ship} ship the ship
+ */
+export function restoreSpaceState(space, ship) {
+
+	// parse from localStorage
+	let savedPlanets = JSON.parse(window.localStorage.getItem("planets"));
+	let savedStar = JSON.parse(window.localStorage.getItem("star"));
+	let savedShipPos = JSON.parse(window.localStorage.getItem("shipPos"));
+	
+	// if something doesn't check out, stop work
+	if (!(savedPlanets && savedShipPos)) {
+		console.log("restoreSpaceState: conditions not met for restoration");
+		return;
+	}
+	
+	// rehydrate planets and stars
+	let rehydratedPlanets = [];
+	for (let i = 0; i < savedPlanets.length; i++) {
+		let rehydratedPlanet = new Planet({						// taken from space.js
+				radius: Number(savedPlanets[i].radius),
+				color: new THREE.Color().setHex(savedPlanets[i].color),
+				orbitRadius: Number(savedPlanets[i].orbitRadius),
+				omega: Number(savedPlanets[i].omega),
+				initialAngle: Number(savedPlanets[i].angle),
+				mass: Number(savedPlanets[i].mass)
+			});
+			
+		rehydratedPlanet.updatePosition();
+		rehydratedPlanets.push(rehydratedPlanet);
+
+	}
+	let rehydratedStar = new Star({	// this ultimately should have no effect, as all space objects use the same star
+		radius: Number(savedStar.radius),
+		color: new THREE.Color().setHex(savedStar.color),
+		mass: Number(savedStar.mass)
+	});
+
+	// overwrite existing planet and star values
+	space.planets = rehydratedPlanets;
+	space.star = rehydratedStar;
+
+	// add objects, overwriting the existing group
+	space.objs = new THREE.Group();
+	space.objs.add(rehydratedStar.obj);	// add star as object
+
+	// add planets (and trails) as objects
+	for (let i = 0; i < rehydratedPlanets.length; i++) {
+		space.objs.add(rehydratedPlanets[i].obj);
+
+		if (rehydratedPlanets[i].trail !== null) {
+            space.objs.add(rehydratedPlanets[i].trail.line);
+        }
+	}
+
+
+	// restore ship position
+	ship.obj.position.set(savedShipPos["x"], savedShipPos["y"], savedShipPos["z"]);
+	ship.obj.lookAt(savedShipPos["x"] + savedShipPos["dir"]["x"], 
+					savedShipPos["y"] + savedShipPos["dir"]["y"], 
+					savedShipPos["z"] + savedShipPos["dir"]["z"])
+
+	window.localStorage.removeItem("shipPos");
+	window.localStorage.removeItem("star");
+	window.localStorage.removeItem("planets");
+	console.log("restoreSpaceState: localStorage cleared");
+}
 
 /**
  * Transition camera from space to the surface of the world
@@ -179,20 +313,20 @@ export function createCameraSphere(camera) {
  * Note that this is non-conditional, i.e. repeatedly calling this function will always cause a page load, even if the camera and planet don't fulfill
  * expected conditions
  * 
- * @param {THREE.Camera} camera the camera
+ * @param {THREE.Scene} space the THREE.Scene object containing stars and planets, as returned by space.randomGenerateSpace()
+ * @param {SHIP} ship the ship
+ * @param {THREE.Mesh} cameraSphere the camera sphere mesh
  * @param {number} dt delta time in seconds
  * @param {number} fadeTime the amount of time, in seconds, that the fade takes; default to 2.0 seconds
  * @param {string} targetPage the page to change to; defaults to ./surface.html
  */
-export function transitionToSurface(cameraSphere, dt, fadeTime = 2.0, targetPage = './surface.html') {
+export function transitionToSurface(space, ship, cameraSphere, dt, fadeTime = 2.0, targetPage = './surface.html') {
 	if (cameraSphere.material.opacity < 1.0) {
 		cameraSphere.material.opacity += dt / fadeTime;
 	}
 
-	else {
-		document.addEventListener("navigate", () => {}); // this only exists to do nothing if we have already initiated navigation
+	else if (!window.localStorage.getItem("shipPos")) { // if we don't have a stored save, save and navigate
+		saveSpaceState(space, ship);
 		navigation.navigate(targetPage);	// we can't do speculation rules for non-chromium browsers
-		
 	}
-
 }

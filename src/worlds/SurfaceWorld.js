@@ -734,6 +734,8 @@ export class SurfaceWorld {
 		// Debug: F breaks whatever you're aiming at right away (what clicking did before bombs).
 		if (event.code === 'KeyF' && !event.repeat && this.target) this.shatter(this.target, this.targetPoint, CLICK_STRENGTH);
 		if (event.code === 'KeyQ' && !event.repeat && !this.hud.isDialogOpen) this.toggleGrapple();
+
+		if (event.code === 'KeyL' && !event.repeat) navigation.back();
 	};
 	handleKeyUp = (event) => this.keys.delete(event.code);
 	handleBlur = () => this.keys.clear(); // if window lost focus: forget held keys so you don't keep walking
