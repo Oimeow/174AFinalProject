@@ -18,8 +18,8 @@ import { dropFloating } from '../systems/support.js';
 import { isDestroyed, updateDamage, volumeOfPieces } from '../systems/damage.js';
 import { loadState } from '../state.js';
 import {
-	offerFor, acceptTask, taskBuildingDestroyed, isTaskDone, claimReward, failTask, ramOf,
-	offerText, reminderText, doneText, noTasksText, objectiveText,
+	offerFor, acceptTask, taskBuildingDestroyed, taskBombThrown, isTaskDone, claimReward, failTask, ramOf,
+	offerText, reminderText, doneText, noTasksText, objectiveText, budgetFailedText,
 } from '../systems/tasks.js';
 import { createNpc, TALK_RADIUS } from '../models/npc.js';
 import { createCottage, createTower, disposeBuilding, getSolids, setBuildingHighlight, showShards } from '../models/building.js';
@@ -394,7 +394,7 @@ export class SurfaceWorld {
 				: createCottage(width, depth, height, color, styleRng);
 			model.position.set(x, this.floorHeight(x, z, width, depth), z); // the model's feet are at its y = 0
 			this.scene.add(model);
-			const building = { model, x, z, width, depth, height };
+			const building = { model, kind: isTower ? 'tower' : 'cottage', x, z, width, depth, height }; // kind: for "towers only" tasks
 			model.userData.building = building; // so a raycast hit on the model can find its record (same idea as the NPC's talkZone)
 			chunk.buildings.push(building);
 			this.physics.addBuilding(building, getSolids(model)); // so you can't walk through it
@@ -650,6 +650,10 @@ export class SurfaceWorld {
 		this.scene.add(mesh);
 		const body = this.physics.addBall(start, look.multiplyScalar(THROW_SPEED), BOMB_RADIUS);
 		this.bombs.push({ mesh, body });
+
+		// A bomb budget task counts every throw; one past the budget fails it.
+		if (taskBombThrown(this.state, this.planet.seed)) this.hud.setObjective(budgetFailedText());
+		else this.showTask(); // bombs left went down
 	}
 
 	/** Blow up the bombs that hit a building or the ground since last frame, move the rest's meshes to their bodies. */
@@ -768,7 +772,7 @@ export class SurfaceWorld {
 		const wasDestroyed = isDestroyed(building);
 		updateDamage(building); // once per hit, remembered on the building
 		if (!wasDestroyed && isDestroyed(building)) { // this hit knocked it down: counts once, never again
-			taskBuildingDestroyed(this.state);
+			taskBuildingDestroyed(this.state, building);
 			this.showTask();
 		}
 
@@ -827,7 +831,7 @@ export class SurfaceWorld {
 		// Free: offer the planet's next task, if it has any left.
 		const offer = offerFor(state, seed);
 		if (!offer) {
-			this.hud.openDialog({ text: noTasksText(), onClose });
+			this.hud.openDialog({ text: noTasksText(seed), onClose });
 			return;
 		}
 		this.hud.openDialog({
