@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
-import { boundsOf } from '../systems/fracture.js';
+import { boundsOf, carve, faceNormal, hollowOut } from '../systems/fracture.js';
 import { createRandom } from '../systems/random.js';
 
 const Y_AXIS = new THREE.Vector3(0, 1, 0);
@@ -40,6 +40,8 @@ const DOOR_OUTSET = 0.25;     // the door sticks out a bit more than its frame
 const WOOD = { specular: 0x111111, shininess: 5 };   // faint, wide highlight -> rough
 const METAL = { specular: 0x999999, shininess: 80 }; // bright, tight highlight -> polished
 
+const WALL_THICKNESS = 0.3; // once it breaks and you can see inside. Thick enough to hide the inner half of beams and doors
+
 const TEXTURE_TILE = 2; // one copy of a texture covers 2x2 units (one person tall)
 const PLANK_WIDTHS = [46, 38, 52, 34, 48, 38]; // in pixels, uneven on purpose. Must add up to the texture size (256)
 const STONE_WIDTHS = [84, 62, 110]; // same idea
@@ -65,6 +67,7 @@ export function createCottage(width, depth, height, color, styleRng) {
 	const roofMaterial = new THREE.MeshPhongMaterial({ ...WOOD, color: ROOF_COLOR, map: SHINGLE_TEXTURE });
 
 	const walls = new THREE.Mesh(createTiledBox(width, height, depth), wallMaterial);
+	walls.userData.hollow = WALL_THICKNESS; // looks like a full box, but getSolids() makes it hollow
 	walls.position.y = height / 2; // box is centered on its middle, so lift it by half its height
 	cottage.add(walls);
 
@@ -73,14 +76,22 @@ export function createCottage(width, depth, height, color, styleRng) {
 		createTiledBox(width + 2 * STONE_OUTSET, STONE_HEIGHT, depth + 2 * STONE_OUTSET),
 		new THREE.MeshPhongMaterial({ ...WOOD, color: STONE_COLOR, map: STONE_TEXTURE }) // rough like wood, so the same settings work
 	);
+	base.userData.hollow = STONE_OUTSET; // just the part that's outside the walls
 	base.position.y = STONE_HEIGHT / 2;
 	cottage.add(base);
 
 	const beamMaterial = new THREE.MeshPhongMaterial({ ...WOOD, color: BEAM_COLOR });
-	cottage.add(new THREE.Mesh(createCornerBeams(width, depth, height), beamMaterial));
+	const beams = new THREE.Mesh(createCornerBeams(width, depth, height), beamMaterial);
+	cottage.add(beams);
 
 	const side = Math.floor(styleRng() * 4); // 0..3, see createDoor()
-	cottage.add(...createDoor(width, depth, side, beamMaterial));
+	const [frame, door, knob] = createDoor(width, depth, side, beamMaterial);
+	cottage.add(frame, door, knob);
+	// The door and frame are half inside the wall (and the base), so carve them out of those. The door is also in the frame.
+	// The beams are mostly inside the walls too, so the walls stop at the beams.
+	walls.userData.cutouts = [beams, frame, door];
+	base.userData.cutouts = [frame, door];
+	frame.userData.cutouts = [door];
 
 	// The ridge runs along the longer side. Everything below is built with the ridge along z, then turned if it should be x.
 	const ridgeAlongX = width > depth;
@@ -91,10 +102,12 @@ export function createCottage(width, depth, height, color, styleRng) {
 
 	// The triangles of wall under the roof, at both ends.
 	const gables = new THREE.Mesh(createGables(span, length, height, ridgeHeight), wallMaterial);
+	gables.userData.hollow = WALL_THICKNESS;
 	gables.geometry.rotateY(turn);
 	cottage.add(gables);
 
 	// Two tilted slabs, leaning on each other at the ridge.
+	const slabs = [];
 	const angle = Math.atan(ROOF_PITCH);
 	const slope = span / 2 / Math.cos(angle) + ROOF_OVERHANG; // ridge to wall along the slope, plus the bit sticking out
 	for (const flip of [0, Math.PI]) { // second slab = the first one spun half way around
@@ -103,13 +116,19 @@ export function createCottage(width, depth, height, color, styleRng) {
 		geometry.rotateZ(-angle);                             // ...so it tilts around that edge...
 		geometry.translate(0, ridgeHeight, 0);                // ...and that edge ends up on the ridge
 		geometry.rotateY(flip + turn);
-		cottage.add(new THREE.Mesh(geometry, roofMaterial));
+		slabs.push(new THREE.Mesh(geometry, roofMaterial));
 	}
+	cottage.add(...slabs);
 
 	const ridge = part(roofMaterial, RIDGE_SIZE, RIDGE_SIZE, length + 2 * ROOF_OVERHANG + 0.1); // 0.1 longer, so the ends don't flicker with the slabs'
 	ridge.position.y = ridgeHeight + RIDGE_SIZE / 4;
 	ridge.rotation.y = turn;
 	cottage.add(ridge);
+
+	// The ridge sinks into the slabs and the tops of the gables, and the beam tops poke a tiny bit into the slabs.
+	for (const slab of slabs) slab.userData.cutouts = [ridge];
+	gables.userData.cutouts = [ridge];
+	beams.userData.cutouts = slabs;
 
 	return cottage;
 }
@@ -132,6 +151,7 @@ export function createTower(width, depth, height, color, styleRng) {
 	const roofMaterial = new THREE.MeshPhongMaterial({ ...METAL, color: color.clone().multiplyScalar(CAP_DARKEN) });
 
 	const walls = part(wallMaterial, width, height, depth);
+	walls.userData.hollow = WALL_THICKNESS;
 	walls.position.y = height / 2;
 	tower.add(walls);
 
@@ -172,44 +192,61 @@ export function setBuildingHighlight(building, on) {
 }
 
 /**
- * The building as a list of convex solids, in its own space, so it can be cut up. Boxes, plus the gables.
+ * The building as a list of convex solids, in its own space, so it can be cut up. Boxes, the gables, and thin panels
+ * for the parts that are hollow (userData.hollow = how thick).
+ * Parts built into another part (a door in a wall) get carved out of it (userData.cutouts = those parts), so no two
+ * solids overlap. Overlapping solids would end up inside each other once they break, and physics shoves them apart hard.
  * A solid is a list of faces, a face is a loop of corners, counterclockwise seen from outside.
  * @param {THREE.Group} building from createCottage() or createTower()
  * @returns {{ mesh: THREE.Mesh, faces: THREE.Vector3[][] }[]} mesh = the part the solid belongs to
  */
 export function getSolids(building) {
-	const solids = [];
-	for (const mesh of building.children) {
-		if (!mesh.isMesh) continue;
-		mesh.updateMatrix(); // the part's position/rotation/scale inside the building
-		const { position, uv } = mesh.geometry.attributes;
-		const toFaces = (loops, hasTexture) => loops.map((loop) => loop.map((i) => {
-			const point = new THREE.Vector3().fromBufferAttribute(position, i).applyMatrix4(mesh.matrix);
-			if (hasTexture) point.uv = new THREE.Vector2().fromBufferAttribute(uv, i); // so shards keep the same bit of texture
-			return point;
-		}));
+	// First every part's plain solids, then make them hollow and carve, since carving needs the other parts' solids.
+	const meshes = building.children.filter((child) => child.isMesh);
+	const plain = new Map(meshes.map((mesh) => [mesh, solidsOf(mesh)]));
 
-		// Gables list their own faces. Everything else is made of boxes: 4 corners per face, 6 faces per box.
-		const { faces, hiddenFaces } = mesh.geometry.userData;
-		if (faces) {
-			solids.push({ mesh, faces: [...toFaces(faces, true), ...toFaces(hiddenFaces, false)] });
-			continue;
+	const solids = [];
+	for (const mesh of meshes) {
+		const { hollow, cutouts = [] } = mesh.userData;
+		let parts = hollow ? plain.get(mesh).flatMap((faces) => hollowOut(faces, hollow)) : plain.get(mesh);
+		for (const cutter of cutouts.flatMap((other) => plain.get(other))) {
+			parts = parts.flatMap((faces) => carve(faces, cutter));
 		}
-		for (let box = 0; box < position.count; box += 24) { // corner beams are 4 boxes in one geometry
-			const loops = [];
-			// BoxGeometry's corners go in a Z shape (top left, top right, bottom left, bottom right), 0-2-3-1 walks around it.
-			for (let i = box; i < box + 24; i += 4) loops.push([i, i + 2, i + 3, i + 1]);
-			solids.push({ mesh, faces: toFaces(loops, true) });
-		}
+		for (const faces of parts) solids.push({ mesh, faces });
+	}
+	return solids;
+}
+
+/** One part's convex solids in the building's space, before making it hollow or carving anything out. */
+function solidsOf(mesh) {
+	mesh.updateMatrix(); // the part's position/rotation/scale inside the building
+	const { position, uv } = mesh.geometry.attributes;
+	const toFaces = (loops, hasTexture) => loops.map((loop) => loop.map((i) => {
+		const point = new THREE.Vector3().fromBufferAttribute(position, i).applyMatrix4(mesh.matrix);
+		if (hasTexture) point.uv = new THREE.Vector2().fromBufferAttribute(uv, i); // so shards keep the same bit of texture
+		return point;
+	}));
+
+	// Gables list their own faces. Everything else is made of boxes: 4 corners per face, 6 faces per box.
+	const { faces, hiddenFaces } = mesh.geometry.userData;
+	if (faces) return [[...toFaces(faces, true), ...toFaces(hiddenFaces, false)]];
+
+	const solids = [];
+	for (let box = 0; box < position.count; box += 24) { // corner beams are 4 boxes in one geometry
+		const loops = [];
+		// BoxGeometry's corners go in a Z shape (top left, top right, bottom left, bottom right), 0-2-3-1 walks around it.
+		for (let i = box; i < box + 24; i += 4) loops.push([i, i + 2, i + 3, i + 1]);
+		solids.push(toFaces(loops, true));
 	}
 	return solids;
 }
 
 /**
- * Swap a building's parts for one mesh per shard. Looks the same as before, but now every shard can move by itself.
+ * Swap a building's parts for one mesh per shard, so every shard can move by itself.
  * After another hit only the shards that changed get rebuilt.
  * @param {THREE.Group} building from createCottage() or createTower()
- * @param {{ pieces: object[], model?: THREE.Mesh }[]} shards from breakShards(), each one gets its mesh saved as shard.model
+ * @param {{ pieces: object[], model?: THREE.Mesh }[]} shards from breakShards(). Each one gets: model (its mesh),
+ *   center (where its middle was when it was made) and bottom (how far its lowest corner is from the middle, negative)
  */
 export function showShards(building, shards) {
 	const keep = new Set(shards.map((shard) => shard.model));
@@ -220,18 +257,18 @@ export function showShards(building, shards) {
 
 	for (const shard of shards) {
 		if (shard.model) continue; // didn't change
-		shard.model = createShardMesh(shard.pieces);
+		const bounds = boundsOf(shard.pieces);
+		shard.center = bounds.getCenter(new THREE.Vector3());
+		shard.model = createShardMesh(shard.pieces, shard.center);
 		building.add(shard.model);
 	}
 }
 
 /**
  * One mesh out of a shard's pieces, using the materials of the parts they broke off of.
- * Its position is the middle of the shard (not the building's feet), so it can spin around its own middle.
+ * Its position is center, the middle of the shard (not the building's feet), so it can spin around its own middle.
  */
-function createShardMesh(pieces) {
-	const center = boundsOf(pieces).getCenter(new THREE.Vector3());
-
+function createShardMesh(pieces, center) {
 	// Sort the faces by material, so each material is drawn once per shard.
 	const facesByMaterial = new Map();
 	for (const piece of pieces) {
@@ -254,6 +291,8 @@ function createShardMesh(pieces) {
 	geometry.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
 	geometry.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
 
+	geometry.computeBoundingSphere(); // breakShards() uses it
+
 	const mesh = new THREE.Mesh(geometry, materials);
 	mesh.position.copy(center);
 	return mesh;
@@ -261,15 +300,8 @@ function createShardMesh(pieces) {
 
 /** Add a flat face (a loop of corners) as triangles to the lists, with positions relative to center. */
 function addFace(face, center, positions, normals, uvs) {
-	// Which way it faces: sum of the triangles' cross products (one alone could be too thin to be exact).
-	const normal = new THREE.Vector3();
-	for (let i = 1; i + 1 < face.length; i++) {
-		const toA = new THREE.Vector3().subVectors(face[i], face[0]);
-		const toB = new THREE.Vector3().subVectors(face[i + 1], face[0]);
-		normal.add(toA.cross(toB));
-	}
-	if (normal.lengthSq() < 1e-16) return; // a sliver with no area
-	normal.normalize();
+	const normal = faceNormal(face);
+	if (normal.lengthSq() === 0) return; // a sliver with no area
 
 	const hasTexture = face.every((point) => point.uv); // false on cut faces
 	// Triangle fan: corner 0 with every edge after it. Works because faces are convex.
@@ -300,48 +332,7 @@ function materialsOf(mesh) {
 }
 
 /**
- * Draw the broken shards' edges on a building as dark crack lines, replacing the ones from an earlier hit.
- * @param {THREE.Group} building from createCottage() or createTower()
- * @param {{ broken: boolean, pieces: { faces: THREE.Vector3[][] }[] }[]} shards from breakShards(), in the building's own space
- */
-export function showCracks(building, shards) {
-	const old = building.userData.cracks;
-	if (old) {
-		building.remove(old);
-		old.geometry.dispose();
-		old.material.dispose();
-	}
-
-	// LineSegments draws a separate line for every pair of points: [a, b, c, d] -> a-b and c-d.
-	const points = [];
-	for (const piece of shards.filter((shard) => shard.broken).flatMap((shard) => shard.pieces)) { // all the broken pieces in one list
-		for (const face of piece.faces) {
-			for (let i = 0; i < face.length; i++) points.push(face[i], face[(i + 1) % face.length]); // each edge of the loop
-		}
-	}
-	const cracks = new THREE.LineSegments(
-		new THREE.BufferGeometry().setFromPoints(points),
-		new THREE.LineBasicMaterial({ color: 0x222222 })
-	);
-	cracks.raycast = () => {}; // crosshair ignores the lines (it counts as hitting a line from up to 1 unit away, so aim would be off)
-	building.add(cracks);
-	building.userData.cracks = cracks;
-
-	// The cracks on the outside lie exactly on the wall surface, so walls and lines would flicker (z-fighting).
-	// polygonOffset nudges the building's faces a hair away from the camera in the depth test, so lines on the
-	// surface win. Lines inside the building stay hidden behind the walls.
-	building.traverse((obj) => {
-		if (!obj.isMesh) return;
-		for (const material of materialsOf(obj)) {
-			material.polygonOffset = true;
-			material.polygonOffsetFactor = 1;
-			material.polygonOffsetUnits = 1;
-		}
-	});
-}
-
-/**
- * Free a building's GPU memory: materials, plus any geometry that's its own (cottage walls, roof, crack lines).
+ * Free a building's GPU memory: materials, plus any geometry that's its own (cottage walls, roof, shards).
  * The box geometry and textures are shared by every building, so they stay (material.dispose() leaves textures alone).
  * @param {THREE.Group} building from createCottage() or createTower()
  */
@@ -458,7 +449,7 @@ function createDoor(width, depth, side, frameMaterial) {
 	return [
 		place(frame, 0, (DOOR_HEIGHT + FRAME_SIZE) / 2, wall),
 		place(door, 0, DOOR_HEIGHT / 2, wall),
-		place(knob, DOOR_WIDTH / 2 - 0.15, DOOR_HEIGHT * 0.45, wall + DOOR_OUTSET + 0.03), // near the right edge, a bit below the middle
+		place(knob, DOOR_WIDTH / 2 - 0.15, DOOR_HEIGHT * 0.45, wall + DOOR_OUTSET + 0.05), // on the door, near the right edge, a bit below the middle
 	];
 }
 
