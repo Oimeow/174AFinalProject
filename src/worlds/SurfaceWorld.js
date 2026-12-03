@@ -1,0 +1,811 @@
+// 2d infinite terrain world
+
+import * as THREE from 'three';
+import {
+	EYE_HEIGHT, WALK_SPEED, SPRINT_SPEED, FOV, SPRINT_FOV, FOV_EASE, JUMP_SPEED, MOUSE_SENSITIVITY,
+	GRAPPLE_SPEED, GRAPPLE_FOV, GRAPPLE_STOP, GRAPPLE_KEEP, AIR_DRAG,
+	CHUNK_SIZE, VIEW_DISTANCE, CHUNK_MARGIN,
+	CITY_NOISE_SCALE, CITY_EMPTY_BELOW, CITY_FULL_ABOVE, HILL_HEIGHT, HILL_SCALE, HILLS_FULL_BELOW, HILLS_GONE_ABOVE, TERRAIN_CELLS,
+	MAX_BUILDINGS_PER_CHUNK, BUILDING_GAP, TOWER_CHANCE, COTTAGE, TOWER,
+	TARGET_RANGE, MIN_REACH, MAX_REACH, WEAK_SHARD_VOLUME, STRONG_SHARD_VOLUME, MIN_SHARDS, MAX_SHARDS, CLICK_STRENGTH, MAX_BLAST_SPEED,
+	THROW_SPEED, BOMB_RADIUS, BOMB_STRENGTH,
+} from '../constants.js';
+import { breakShards, pickShardSeeds, pickShellSeeds, piecesInReach, volumeInReach } from '../systems/fracture.js';
+import { SimplexNoise } from 'three/examples/jsm/math/SimplexNoise.js';
+import { createRandom, chunkSeed } from '../systems/random.js';
+import { ShardPhysics } from '../systems/surfacePhysics.js';
+import { dropFloating } from '../systems/support.js';
+import { createNpc, TALK_RADIUS } from '../models/npc.js';
+import { createCottage, createTower, disposeBuilding, getSolids, setBuildingHighlight, showShards } from '../models/building.js';
+
+const Y_AXIS = new THREE.Vector3(0, 1, 0);
+const MAX_PITCH = Math.PI / 2 - 0.01; // slightly less than straight up/down so the view can't flip over
+const SPAWN_CLEAR_RADIUS = 8; // no buildings this close to the center, so you never spawn inside one (also covers the NPC)
+const SPAWN_DROP = 0.05; // you start this far above the ground and drop onto it (see enter())
+const THROW_FROM = 0.8; // bombs start this far in front of your eyes: outside your own body (0.4 wide each way)
+// Explosions (visual only)
+const FLASH_TIME = 0.35;       // seconds a fireball takes to grow and fade out
+const FLASH_SIZE = 2.5;        // how big (radius) it gets
+const FLASH_COLOR = 0xffaa44;  // orange
+const FLASH_LIGHT = 400;       // brightness of the light it gives off at the start
+const FLASH_LIGHT_RANGE = 30;  // and how far that light reaches
+const BLINK_RATE = 4;          // bomb light blinks per second
+// Grapple
+const GRAPPLE_COLOR = 0x39ff18;                       // neon green
+const GRAPPLE_THICKNESS = 0.03;                       // rope radius (units)
+const GRAPPLE_HAND = new THREE.Vector3(0.2, -0.25, -0.3); // where the rope leaves you, in camera space: a bit right, down, ahead
+const GRAPPLE_STUCK = 0.3; // got less than this share of a pull step done (something's in the way): let go
+const NPC_POSITION = new THREE.Vector3(5, 0, -5); // in front of spawn, off to the right
+const GRID_SPACING = 2; // visual only distance between the ground grid lines
+const SPAWN_FLAT_RADIUS = 15; // ground is flat this close to spawn (the NPC stands here), hills fade in by 2.5x this
+
+/** Map key for a chunk, e.g. chunkKey(3, -2) -> "3,-2". */
+const chunkKey = (cx, cz) => `${cx},${cz}`;
+
+const SCREEN_CENTER = new THREE.Vector2(0, 0); // the crosshair, in Three.js screen coords (-1..1 on each axis, 0,0 = middle)
+
+// Used for any planet param that isn't passed in to enter().
+const DEFAULT_PARAMS = {
+	groundColor: 0x4e7a0b, // brown-greenish
+	skyColor: 0x87ceeb, //sky blue
+	// Each building picks one color from its kind's list. A planet can pass its own lists (e.g. all reds for a desert world).
+	cottageColors: [
+		0xe0bd85, // pine
+		0xd19c5f, // honey
+		0xbd7f4f, // cedar
+	],
+	towerColors: [
+		0x8f9ba6, // steel
+		0x72879c, // blue steel
+		0xb3b8bc, // aluminum
+	],
+	gravity: 5, // units/s^2 (Earth is 9.8, lower is floatier: higher jumps, slower falling shards)
+	seed: 1, // same seed -> same building layout
+	name: 'PLANET', // shown in the HUD
+};
+
+export class SurfaceWorld {
+
+	/**
+	 * @param {THREE.WebGLRenderer} renderer
+	 * @param {import('../ui/hud.js').Hud} hud shared HUD, owned by the page (not the world)
+	 */
+
+	constructor(renderer, hud) {
+		this.renderer = renderer;
+		this.hud = hud;
+		this.scene = new THREE.Scene();
+		this.camera = new THREE.PerspectiveCamera(FOV, window.innerWidth / window.innerHeight, 0.1, 1000);
+
+		this.yaw = 0;   // turn left/right, radians around world Y
+		this.pitch = 0; // look up/down, radians around the camera's X
+
+		this.keys = new Set(); // codes of keys currently held down, e.g. 'KeyW'
+		this.upSpeed = 0; // units/s, positive = going up (jumping), negative = falling back down
+		this.grounded = true; // standing on something (the ground, a roof, rubble), so you can jump
+		this.bombs = []; // thrown bombs still flying around: { mesh, body }
+
+		// Loaded chunks, keyed by chunkKey(cx, cz). Each is { cx, cz, buildings }, where buildings holds
+		// { model, x, z, width, depth, height }. x/z is the footprint center on the ground, numbers are kept
+		// separately from the model so game logic (chunks, collision, destruction) doesn't have to recompute objects.
+		this.chunks = new Map();
+		this.currentChunk = null; // key of the chunk the player is standing in
+		this.physics = null; // made in enter(), holds the broken buildings and their loose shards
+
+		// Aiming: a ray shot from the camera through the crosshair. far = ignore anything past TARGET_RANGE.
+		this.raycaster = new THREE.Raycaster();
+		this.raycaster.far = TARGET_RANGE;
+		this.target = null; // building record under the crosshair, or null
+		this.targetPoint = null; // exact world point the crosshair ray hit on it
+	}
+
+	/**
+	 * Build the world. Called when the player lands on a planet.
+	 * @param {object} params planet settings - missing fields fall back to DEFAULT_PARAMS
+	 */
+
+	enter(params = {}) {
+		const planet = { ...DEFAULT_PARAMS, ...params }; // defaults - ... in js just means use params defined above, overridden by whatever was passed in
+		this.planet = planet;
+		this.physics = new ShardPhysics(planet.gravity);
+		this.hud.setPlanet(planet.name);
+		this.hud.setSeed(planet.seed);
+
+		this.scene.background = new THREE.Color(planet.skyColor);
+		// Fully fogged by the edge of the loaded area, so chunks popping in/out out there are never seen.
+		this.scene.fog = new THREE.Fog(planet.skyColor, 20, VIEW_DISTANCE * CHUNK_SIZE);
+
+		// Soft fill light: sky color from above, ground color bounced from below.
+		const hemiLight = new THREE.HemisphereLight(planet.skyColor, planet.groundColor, 2);
+
+		// "Sun": one direction for the whole world, gives objects a lit side and a dark side.
+		const sun = new THREE.DirectionalLight(0xffffff, 2); 
+
+		sun.position.set(30, 50, 20); // TODO: replace with relative position to star globally
+
+		this.scene.add(hemiLight, sun);
+
+		// Explosion light: always in the scene, just off (intensity 0) until something blows up. Adding and removing
+		// lights instead would make every material rebuild its shader, which stutters.
+		this.flashLight = new THREE.PointLight(FLASH_COLOR, 0, FLASH_LIGHT_RANGE);
+		this.scene.add(this.flashLight);
+		this.flashes = []; // explosion fireballs still fading: { mesh, age }
+
+		// The ground: every chunk gets its own piece of hilly ground (see buildTerrain()), all sharing this material.
+		// The faint grid is a texture now, so its lines follow the hills.
+		this.groundTexture = createGridTexture();
+		this.groundTexture.repeat.set(CHUNK_SIZE / GRID_SPACING, CHUNK_SIZE / GRID_SPACING); // one square per GRID_SPACING
+		this.groundTexture.anisotropy = this.renderer.capabilities.getMaxAnisotropy(); // keeps far lines sharp at low angles
+		this.groundMaterial = new THREE.MeshPhongMaterial({ color: planet.groundColor, map: this.groundTexture });
+
+		// Smooth noise that decides where the cities are. SimplexNoise shuffles itself with whatever
+		// .random() we hand it, so seeding that with the planet seed gives every planet its own city map.
+		this.cityNoise = new SimplexNoise({ random: createRandom(planet.seed) });
+		this.hillNoise = new SimplexNoise({ random: createRandom(planet.seed + 1) }); // its own, so hills don't follow cities
+
+		this.npc = createNpc();
+		this.npc.position.copy(NPC_POSITION);
+		this.npc.rotation.y = Math.atan2(-NPC_POSITION.x, -NPC_POSITION.z); // turn to face the spawn point (origin)
+		this.scene.add(this.npc);
+		this.talkZoneCenter = this.npc.userData.talkZone.getWorldPosition(new THREE.Vector3()); // NPC never moves, so compute once
+		this.inTalkZone = false;
+
+		// Start in the center of the map, a hair above the ground: starting exactly on it puts you inside Rapier's
+		// skin, and then you sink right through.
+		this.camera.position.set(0, EYE_HEIGHT + SPAWN_DROP, 0);
+		this.upSpeed = 0; // start on the ground, not mid-jump
+		this.grounded = true;
+		this.grapple = null; // { building, anchor, line, velocity } while hooked onto something
+		this.fling = new THREE.Vector3(); // sideways speed left over from a grapple, carries you through the air
+
+		this.yaw = 0;
+		this.pitch = 0;
+
+		this.currentChunk = null; // forces updateChunks() to load the starting area
+		this.updateChunks();
+
+		this.renderer.domElement.addEventListener('click', this.handleClick);
+		document.addEventListener('mousemove', this.handleMouseMove);
+		window.addEventListener('keydown', this.handleKeyDown);
+		window.addEventListener('keyup', this.handleKeyUp);
+		window.addEventListener('blur', this.handleBlur);
+	}
+
+	/**
+	 * Load every chunk within VIEW_DISTANCE of the player and unload the rest.
+	 * Cheap to call every frame: it returns right away unless the player crossed into a new chunk.
+	 */
+	updateChunks() {
+		// Which chunk the player is in. floor (not round/truncate) so -0.5 -> chunk -1, not 0.
+		const cx = Math.floor(this.camera.position.x / CHUNK_SIZE);
+		const cz = Math.floor(this.camera.position.z / CHUNK_SIZE);
+		const key = chunkKey(cx, cz);
+		if (key === this.currentChunk) return; // same chunk as last frame, nothing to do
+		this.currentChunk = key;
+
+		// Load the square of chunks around the player, remembering which ones should exist.
+		const wanted = new Set();
+		for (let dx = -VIEW_DISTANCE; dx <= VIEW_DISTANCE; dx++) {
+			for (let dz = -VIEW_DISTANCE; dz <= VIEW_DISTANCE; dz++) {
+				const k = chunkKey(cx + dx, cz + dz);
+				wanted.add(k);
+				if (!this.chunks.has(k)) this.loadChunk(cx + dx, cz + dz);
+			}
+		}
+
+		// Anything loaded that's no longer in that square is too far away now.
+		for (const k of this.chunks.keys()) {
+			if (!wanted.has(k)) this.unloadChunk(k);
+		}
+	}
+
+	/**
+	 * How built-up the city is at a spot on the ground: 0 = open land, 1 = full downtown.
+	 * Nearby spots give similar values, so cities fade in and out smoothly instead of being random static.
+	 * @param {number} x world x
+	 * @param {number} z world z
+	 * @returns {number} density in [0, 1]
+	 */
+	cityDensity(x, z) {
+		const n = this.cityNoise.noise(x / CITY_NOISE_SCALE, z / CITY_NOISE_SCALE); // roughly -1..1
+		// smoothstep: 0 below EMPTY, 1 above FULL, an S-curve in between. Without it most of the world would be
+		// "medium" (noise hangs around 0); this pushes it toward clear cities and clear open land.
+		return THREE.MathUtils.smoothstep(n, CITY_EMPTY_BELOW, CITY_FULL_ABOVE);
+	}
+
+	/**
+	 * How high the ground is at a spot. Rolling hills out in the open, flat in town (so buildings sit level) and flat
+	 * around spawn. Never below 0.
+	 * @param {number} x world x
+	 * @param {number} z world z
+	 * @returns {number} height (units)
+	 */
+	terrainHeight(x, z) {
+		// Two layers of noise: big hills, plus smaller bumps on top (half the size, half as tall).
+		const big = this.hillNoise.noise(x / HILL_SCALE, z / HILL_SCALE);
+		const small = this.hillNoise.noise(x / (HILL_SCALE / 2) + 100, z / (HILL_SCALE / 2) + 100); // +100: a different spot in the noise
+		const hills = (big + small / 2) / 1.5 / 2 + 0.5; // -1.5..1.5 -> 0..1
+
+		// 1 out in the open, 0 in town. From the city noise itself (not cityDensity(), which is already 0 at the edge of
+		// town): a chunk counts its buildings at its middle, so its edges can be a bit past where the density hits 0.
+		const city = this.cityNoise.noise(x / CITY_NOISE_SCALE, z / CITY_NOISE_SCALE);
+		const open = 1 - THREE.MathUtils.smoothstep(city, HILLS_FULL_BELOW, HILLS_GONE_ABOVE);
+		const awayFromSpawn = THREE.MathUtils.smoothstep(Math.hypot(x, z), SPAWN_FLAT_RADIUS, SPAWN_FLAT_RADIUS * 2.5);
+		return HILL_HEIGHT * hills * open * awayFromSpawn;
+	}
+
+	/**
+	 * A chunk's piece of ground: a mesh to see, and a matching heightfield so things stand on it. Both come from
+	 * terrainHeight(), so neighboring chunks meet up exactly at their shared edge.
+	 * @param {number} cx chunk column
+	 * @param {number} cz chunk row
+	 * @returns {{ mesh: THREE.Mesh, collider: object }}
+	 */
+	buildTerrain(cx, cz) {
+		const n = TERRAIN_CELLS + 1;              // points per side (16 squares need 17 points)
+		const step = CHUNK_SIZE / TERRAIN_CELLS;  // distance between points
+		const x0 = cx * CHUNK_SIZE;               // the chunk's corner with the smallest x and z
+		const z0 = cz * CHUNK_SIZE;
+
+		const positions = new Float32Array(n * n * 3);
+		const normals = new Float32Array(n * n * 3);
+		const uvs = new Float32Array(n * n * 2);
+		const heights = new Float32Array(n * n); // for Rapier: column by column
+		const normal = new THREE.Vector3();
+		for (let row = 0; row < n; row++) {       // rows go along z
+			for (let col = 0; col < n; col++) {   // columns go along x
+				const x = col * step;
+				const z = row * step;
+				const y = this.terrainHeight(x0 + x, z0 + z);
+				const i = row * n + col;
+				positions.set([x, y, z], i * 3);
+				uvs.set([col / TERRAIN_CELLS, row / TERRAIN_CELLS], i * 2);
+				heights[col * n + row] = y;
+
+				// Which way is "up" for the ground here: from how steep it is along x and along z. Worked out from the
+				// height function itself (not from this chunk's triangles), so both sides of a chunk edge agree and
+				// there's no visible seam in the shading.
+				const e = step / 2;
+				const slopeX = (this.terrainHeight(x0 + x + e, z0 + z) - this.terrainHeight(x0 + x - e, z0 + z)) / (2 * e);
+				const slopeZ = (this.terrainHeight(x0 + x, z0 + z + e) - this.terrainHeight(x0 + x, z0 + z - e)) / (2 * e);
+				normal.set(-slopeX, 1, -slopeZ).normalize();
+				normals.set([normal.x, normal.y, normal.z], i * 3);
+			}
+		}
+
+		// Two triangles per square, corners counterclockwise seen from above so they face up.
+		const indices = [];
+		for (let row = 0; row < TERRAIN_CELLS; row++) {
+			for (let col = 0; col < TERRAIN_CELLS; col++) {
+				const a = row * n + col; // this corner, then the ones +z, +x, and +x+z from it
+				const b = a + n;
+				const c = a + 1;
+				const d = b + 1;
+				indices.push(a, b, c, c, b, d);
+			}
+		}
+		const geometry = new THREE.BufferGeometry();
+		geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+		geometry.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
+		geometry.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+		geometry.setIndex(indices);
+
+		const mesh = new THREE.Mesh(geometry, this.groundMaterial);
+		mesh.position.set(x0, 0, z0);
+		this.scene.add(mesh);
+
+		const center = { x: x0 + CHUNK_SIZE / 2, z: z0 + CHUNK_SIZE / 2 }; // Rapier's heightfield is centered
+		const collider = this.physics.addTerrain(heights, TERRAIN_CELLS, CHUNK_SIZE, center);
+		return { mesh, collider };
+	}
+
+	/**
+	 * Where a building's floor goes: the lowest ground under its corners and middle, so it never floats. On a slight
+	 * slope the uphill side is a bit buried instead, which looks fine.
+	 */
+	floorHeight(x, z, width, depth) {
+		const w = width / 2;
+		const d = depth / 2;
+		return Math.min(
+			this.terrainHeight(x, z),
+			this.terrainHeight(x - w, z - d), this.terrainHeight(x + w, z - d),
+			this.terrainHeight(x - w, z + d), this.terrainHeight(x + w, z + d)
+		);
+	}
+
+	/**
+	 * Build one chunk's buildings. Its random generator is seeded from the planet seed + the chunk's coords,
+	 * so a chunk always comes out the same, no matter what order chunks load in.
+	 * @param {number} cx chunk column
+	 * @param {number} cz chunk row
+	 */
+	loadChunk(cx, cz) {
+		const seed = chunkSeed(this.planet.seed, cx, cz);
+		const layoutRng = createRandom(seed); // where buildings go and how big (Rng = random number generator)
+		// Looks (roof details etc.) get their own stream. If they drew from layoutRng, every style draw would shift
+		// the numbers the *next* building gets, so tweaking how buildings look would move the whole city around.
+		const styleRng = createRandom(seed + 1);
+		const between = (min, max) => min + layoutRng() * (max - min); // random number in [min, max)
+
+		// This chunk's square of ground, shrunk by the margin on every side so no building pokes into a neighbor.
+		const minX = cx * CHUNK_SIZE + CHUNK_MARGIN;
+		const minZ = cz * CHUNK_SIZE + CHUNK_MARGIN;
+		const span = CHUNK_SIZE - 2 * CHUNK_MARGIN; // usable side length
+
+		// How many buildings this chunk gets, from the city density at its center.
+		const centerDensity = this.cityDensity((cx + 0.5) * CHUNK_SIZE, (cz + 0.5) * CHUNK_SIZE);
+		const buildingCount = Math.round(centerDensity * MAX_BUILDINGS_PER_CHUNK);
+
+		const chunk = { cx, cz, buildings: [], terrain: this.buildTerrain(cx, cz) };
+
+		// Cap the attempts so a crowded chunk can't loop forever if spots keep getting rejected.
+		for (let attempt = 0; attempt < buildingCount * 10 && chunk.buildings.length < buildingCount; attempt++) {
+			// Mostly cottages. Squaring the density keeps towers downtown: half density is only a quarter of the chance.
+			const isTower = layoutRng() < TOWER_CHANCE * centerDensity ** 2;
+			const size = isTower ? TOWER : COTTAGE;
+
+			const width = between(size.minWidth, size.maxWidth);   // along x
+			const depth = between(size.minWidth, size.maxWidth);   // along z
+
+			// Center point, chosen so the whole footprint stays inside the usable square.
+			const x = between(minX + width / 2, minX + span - width / 2);
+			const z = between(minZ + depth / 2, minZ + span - depth / 2);
+
+			// Towers get taller toward the middle of a city: the tallest allowed height grows with the density right here
+			// (sampled per building, not per chunk, so heights don't jump at chunk edges). Cottages are the same everywhere.
+			const tallest = isTower
+				? THREE.MathUtils.lerp(size.minHeight, size.maxHeight, this.cityDensity(x, z))
+				: size.maxHeight;
+			const height = between(size.minHeight, tallest);
+
+			// Distance from spawn (the origin) to the nearest point of this footprint.
+			const nearestX = THREE.MathUtils.clamp(0, x - width / 2, x + width / 2);
+			const nearestZ = THREE.MathUtils.clamp(0, z - depth / 2, z + depth / 2);
+			if (Math.hypot(nearestX, nearestZ) < SPAWN_CLEAR_RADIUS) continue; // too close, try another spot
+
+			// Too close to a building already in this chunk? Two boxes are apart if they're apart along x OR along z,
+			// so they clash only when both are too close. (Other chunks can't clash, CHUNK_MARGIN keeps them apart.)
+			const clashes = chunk.buildings.some((other) =>
+				Math.abs(x - other.x) < (width + other.width) / 2 + BUILDING_GAP &&
+				Math.abs(z - other.z) < (depth + other.depth) / 2 + BUILDING_GAP
+			);
+			if (clashes) continue;
+
+			// Pick one palette color. random * length gives 0..2.99, floor makes it a whole index 0..2, each equally likely.
+			const palette = isTower ? this.planet.towerColors : this.planet.cottageColors;
+			const color = new THREE.Color(palette[Math.floor(styleRng() * palette.length)]);
+			const model = isTower
+				? createTower(width, depth, height, color, styleRng)
+				: createCottage(width, depth, height, color, styleRng);
+			model.position.set(x, this.floorHeight(x, z, width, depth), z); // the model's feet are at its y = 0
+			this.scene.add(model);
+			const building = { model, x, z, width, depth, height };
+			model.userData.building = building; // so a raycast hit on the model can find its record (same idea as the NPC's talkZone)
+			chunk.buildings.push(building);
+			this.physics.addBuilding(building, getSolids(model)); // so you can't walk through it
+		}
+
+		this.chunks.set(chunkKey(cx, cz), chunk);
+	}
+
+	/**
+	 * Remove a chunk's buildings from the scene and free their GPU memory.
+	 * @param {string} key the chunk's chunkKey()
+	 */
+	unloadChunk(key) {
+		const chunk = this.chunks.get(key);
+		for (const building of chunk.buildings) {
+			this.scene.remove(building.model);
+			this.physics.removeBuilding(building);
+			disposeBuilding(building.model);
+		}
+		this.scene.remove(chunk.terrain.mesh);
+		chunk.terrain.mesh.geometry.dispose(); // not the material: every chunk shares it
+		this.physics.removeTerrain(chunk.terrain.collider);
+		this.chunks.delete(key);
+	}
+
+	/** @param {number} dt seconds since last frame */
+
+	update(dt) {
+
+		// WASD as a direction relative to the camera, where -Z is forward and +X is right.
+		const move = new THREE.Vector3();
+		if (this.keys.has('KeyW')) move.z -= 1;
+		if (this.keys.has('KeyS')) move.z += 1;
+		if (this.keys.has('KeyA')) move.x -= 1;
+		if (this.keys.has('KeyD')) move.x += 1;
+
+		const moving = move.lengthSq() > 0 && !this.hud.isDialogOpen; // no walking while the dialog is up
+		const sprinting = moving && !this.grapple && (this.keys.has('ShiftLeft') || this.keys.has('ShiftRight'));
+		// Hooked: the rope pulls you straight at the anchor. Space lets go early, with a jump on top of your speed.
+		if (this.grapple && this.keys.has('Space') && !this.hud.isDialogOpen) {
+			this.releaseGrapple();
+			this.upSpeed += JUMP_SPEED;
+		}
+		const zipping = this.grapple ? this.pullGrapple(move, dt) : false; // false once you get there (it lets go)
+
+		if (!zipping) {
+			if (moving) {
+				move.normalize(); // so diagonals aren't faster
+				move.applyAxisAngle(Y_AXIS, this.yaw); // rotate into world space to match where you're facing
+				move.multiplyScalar((sprinting ? SPRINT_SPEED : WALK_SPEED) * dt); // now it's how far to go this frame
+			}
+
+			// Jumping: space gives you an upward speed, the planet's gravity takes it away, until you land on something.
+			// Same JUMP_SPEED everywhere, so low gravity planets send you higher (height = JUMP_SPEED^2 / (2 * gravity)).
+			if (this.grounded && this.keys.has('Space') && !this.hud.isDialogOpen) this.upSpeed = JUMP_SPEED;
+			this.upSpeed -= this.planet.gravity * dt; // gravity changes the speed...
+			move.y = this.upSpeed * dt;               // ...and the speed changes the height
+
+			// Speed left over from a grapple keeps carrying you, fading a bit every second (walking adds on top).
+			move.addScaledVector(this.fling, dt);
+			this.fling.multiplyScalar(Math.exp(-AIR_DRAG * dt)); // same fade no matter the frame rate, like the FOV
+		}
+
+		// Rapier moves the player as far as it can go: it stops at walls (sliding along them), roofs, rubble, the ground.
+		const feet = this.camera.position.clone();
+		feet.y -= EYE_HEIGHT;
+		const { moved, grounded } = this.physics.movePlayer(feet, move);
+		this.camera.position.set(feet.x, feet.y + EYE_HEIGHT, feet.z);
+		this.grounded = grounded;
+		if (grounded && this.upSpeed < 0) this.upSpeed = 0;                  // standing on something: stop falling
+		if (this.upSpeed > 0 && moved.y < move.y - 0.001) this.upSpeed = 0; // bumped your head going up: start falling
+		if (grounded) this.fling.set(0, 0, 0); // landing stops the flying, no sliding
+		// Pulled into a wall: let go, no fling. (moved is Rapier's plain {x, y, z}, not a THREE vector, so no .length())
+		if (zipping && Math.hypot(moved.x, moved.y, moved.z) < move.length() * GRAPPLE_STUCK) this.releaseGrapple(false);
+
+		// Sprinting widens the view, zipping along the rope even more. It slides there a bit each frame instead of
+		// jumping (1 - e^(-k*dt) is the same slide no matter the frame rate).
+		const fov = zipping ? GRAPPLE_FOV : sprinting ? SPRINT_FOV : FOV;
+		if (Math.abs(this.camera.fov - fov) > 0.01) {
+			this.camera.fov += (fov - this.camera.fov) * (1 - Math.exp(-FOV_EASE * dt));
+			this.camera.updateProjectionMatrix();
+		}
+
+		this.updateChunks();
+		this.physics.step(dt);
+		this.time = (this.time ?? 0) + dt; // seconds on this planet, for blinking
+		this.updateBombs();
+		this.updateFlashes(dt);
+		this.updateTarget();
+
+		// Standing inside the NPC's blue ring? (distance on the ground only, ignoring height)
+		const dx = this.camera.position.x - this.talkZoneCenter.x;
+		const dz = this.camera.position.z - this.talkZoneCenter.z;
+		this.inTalkZone = Math.hypot(dx, dz) < TALK_RADIUS;
+		this.hud.setPrompt(this.inTalkZone && !this.hud.isDialogOpen ? 'Press E to talk' : null);
+
+		// 'YXZ' = turn (yaw) first, then tilt (pitch), so looking up/down never tips the horizon sideways.
+
+		this.camera.rotation.set(this.pitch, this.yaw, 0, 'YXZ');
+		this.updateGrappleLine(); // after the camera's final spot and turn, so the rope stays stuck to your hand
+	}
+
+	/** Q: hook onto the highlighted building at the spot you're aiming at, or let go if already hooked. */
+	toggleGrapple() {
+		if (this.grapple) {
+			this.releaseGrapple();
+			return;
+		}
+		if (!this.target) return; // nothing highlighted, nothing to hook onto
+
+		// A thin cylinder, not a THREE.Line: WebGL draws lines 1 pixel wide no matter what. It's 1 unit long, standing
+		// up along y; updateGrappleLine() stretches and turns it to reach from hand to anchor every frame.
+		// Basic material = no lighting, so it glows the same flat green from every side. No fog, so it stays bright far off.
+		const geometry = new THREE.CylinderGeometry(GRAPPLE_THICKNESS, GRAPPLE_THICKNESS, 1, 6); // 6 sides is plenty this thin
+		const line = new THREE.Mesh(geometry, new THREE.MeshBasicMaterial({ color: GRAPPLE_COLOR, fog: false }));
+		this.scene.add(line);
+		// clone: targetPoint gets overwritten every frame as you look around, the anchor has to stay put
+		// velocity: how fast the rope is pulling you, saved so you keep flying that way when you let go
+		this.grapple = { building: this.target, anchor: this.targetPoint.clone(), line, velocity: new THREE.Vector3() };
+	}
+
+	/**
+	 * Hooked: one frame of getting pulled straight at the anchor, full speed right away, no gravity.
+	 * Getting there lets go, and you keep flying.
+	 * @param {THREE.Vector3} move gets overwritten with this frame's step, in world space
+	 * @param {number} dt seconds since last frame
+	 * @returns {boolean} true if still being pulled
+	 */
+	pullGrapple(move, dt) {
+		const toAnchor = this.grapple.anchor.clone().sub(this.camera.position);
+		const left = toAnchor.length() - GRAPPLE_STOP; // how much farther to go
+		if (left <= 0) {
+			this.releaseGrapple(); // made it
+			this.upSpeed += JUMP_SPEED; // ...and hop at the end, so you pop up onto ledges instead of sliding down the wall
+			return false;
+		}
+		toAnchor.normalize(); // just the direction now (length 1)
+		this.grapple.velocity.copy(toAnchor).multiplyScalar(GRAPPLE_SPEED);
+		move.copy(toAnchor).multiplyScalar(Math.min(GRAPPLE_SPEED * dt, left)); // last step only goes the rest of the way
+		this.upSpeed = 0;
+		return true;
+	}
+
+	/**
+	 * Let go of the rope.
+	 * @param {boolean} keepMomentum keep flying the way you were pulled (some of that speed, GRAPPLE_KEEP)
+	 */
+	releaseGrapple(keepMomentum = true) {
+		if (!this.grapple) return;
+		if (keepMomentum) {
+			const v = this.grapple.velocity.clone().multiplyScalar(GRAPPLE_KEEP);
+			this.fling.set(v.x, 0, v.z); // sideways part: fades in the air (AIR_DRAG)
+			this.upSpeed = v.y;          // up/down part: gravity takes care of it, like a jump
+		}
+		this.scene.remove(this.grapple.line);
+		this.grapple.line.geometry.dispose();
+		this.grapple.line.material.dispose();
+		this.grapple = null;
+	}
+
+	/** Move the rope's ends: one at your hand (follows the camera), one at the anchor. */
+	updateGrappleLine() {
+		if (!this.grapple) return;
+		this.camera.updateMatrixWorld(); // the camera just moved/turned this frame, refresh before using it
+		const hand = this.camera.localToWorld(GRAPPLE_HAND.clone()); // camera space -> world space
+		const { anchor, line } = this.grapple;
+		const toAnchor = anchor.clone().sub(hand);
+		const length = toAnchor.length();
+		line.position.copy(hand).addScaledVector(toAnchor, 0.5);                 // the cylinder's middle goes halfway between
+		line.scale.set(1, length, 1);                                            // stretch 1 unit long -> the full distance
+		line.quaternion.setFromUnitVectors(Y_AXIS, toAnchor.divideScalar(length)); // turn its "up" to point at the anchor
+	}
+
+	/** Find the building under the crosshair (within TARGET_RANGE) and highlight it. */
+	updateTarget() {
+		// Every loaded building's model, to test the ray against.
+		const models = [];
+		for (const chunk of this.chunks.values()) {
+			for (const building of chunk.buildings) models.push(building.model);
+		}
+
+		this.raycaster.setFromCamera(SCREEN_CENTER, this.camera); // ray starts at the camera, points through the crosshair
+		// true = also test the parts inside each group. Hits come back sorted nearest first, so [0] is what you see.
+		const hit = this.raycaster.intersectObjects(models, true)[0];
+		// The ray hits a part (walls, roof...), its parent is the building's group, which holds the record.
+		const target = hit ? hit.object.parent.userData.building : null;
+		this.targetPoint = hit ? hit.point : null; // updated every frame, even on the same building, for shatter()
+
+		if (target === this.target) return; // still aiming at the same thing, nothing to change
+		if (this.target) setBuildingHighlight(this.target.model, false);
+		if (target) setBuildingHighlight(target.model, true);
+		this.target = target;
+	}
+
+	// Arrow functions so this still means the world when the browser calls them as event listeners.
+	handleClick = () => {
+		if (document.pointerLockElement !== this.renderer.domElement) {
+			this.renderer.domElement.requestPointerLock(); // first click: hides cursor, gives raw mouse movement. Esc releases.
+			return;
+		}
+		this.throwBomb(); // mouse already captured: a click throws a bomb
+	};
+
+	/** Throw a bomb from just in front of your eyes, toward where you're looking. Rapier's gravity makes it arc. */
+	throwBomb() {
+		this.camera.updateMatrixWorld(); // so the look direction below is this frame's, not last frame's
+		const look = this.camera.getWorldDirection(new THREE.Vector3());
+		const start = this.camera.position.clone().addScaledVector(look, THROW_FROM);
+
+		const mesh = new THREE.Mesh(
+			new THREE.SphereGeometry(BOMB_RADIUS, 16, 12),
+			new THREE.MeshPhongMaterial({ color: 0x222222, shininess: 80 })
+		);
+		mesh.position.copy(start);
+		this.scene.add(mesh);
+		const body = this.physics.addBall(start, look.multiplyScalar(THROW_SPEED), BOMB_RADIUS);
+		this.bombs.push({ mesh, body });
+	}
+
+	/** Blow up the bombs that hit a building or the ground since last frame, move the rest's meshes to their bodies. */
+	updateBombs() {
+		// Find what every bomb hit first: an explosion rebuilds that building's physics, which could mess up the
+		// lookup for a second bomb that hit it in the same frame.
+		const hits = this.bombs.map((bomb) => this.physics.buildingTouching(bomb.body) ?? this.physics.groundTouching(bomb.body));
+		this.bombs = this.bombs.filter((bomb, i) => {
+			if (hits[i]) {
+				this.explode(bomb, hits[i] === true ? null : hits[i]); // true = the ground
+				return false; // gone
+			}
+			const p = bomb.body.translation();
+			bomb.mesh.position.set(p.x, p.y, p.z);
+			const on = Math.sin(this.time * BLINK_RATE * 2 * Math.PI) > 0; // on half the time
+			bomb.mesh.material.emissive.setHex(on ? 0xff2200 : 0x000000); // red light on the bomb
+			return true;
+		});
+	}
+
+	/** A fireball (and a burst of light) where something blew up. */
+	addFlash(point) {
+		const mesh = new THREE.Mesh(
+			new THREE.SphereGeometry(1, 16, 12),
+			// Basic = not lit by anything, it's the light. No fog, so it stays bright from far away.
+			new THREE.MeshBasicMaterial({ color: FLASH_COLOR, transparent: true, depthWrite: false, fog: false })
+		);
+		mesh.position.copy(point);
+		this.scene.add(mesh);
+		this.flashes.push({ mesh, age: 0 });
+		this.flashLight.position.copy(point);
+	}
+
+	/** Grow and fade the fireballs, dim the light, and remove fireballs that are done. */
+	updateFlashes(dt) {
+		let brightest = 0;
+		this.flashes = this.flashes.filter((flash) => {
+			flash.age += dt;
+			const t = flash.age / FLASH_TIME; // 0 at the bang, 1 when it's gone
+			if (t >= 1) {
+				this.scene.remove(flash.mesh);
+				flash.mesh.geometry.dispose();
+				flash.mesh.material.dispose();
+				return false;
+			}
+			const grow = 1 - (1 - t) ** 3; // fast at first, then slows down
+			flash.mesh.scale.setScalar(0.3 + (FLASH_SIZE - 0.3) * grow);
+			flash.mesh.material.opacity = 1 - t;
+			brightest = Math.max(brightest, (1 - t) ** 2);
+			return true;
+		});
+		this.flashLight.intensity = FLASH_LIGHT * brightest;
+	}
+
+	/**
+	 * The bomb is gone, and things break right where it was.
+	 * @param {object} bomb
+	 * @param {object|null} building the one it hit, or null if it hit the ground: then every building in reach breaks
+	 */
+	explode(bomb, building) {
+		const p = bomb.body.translation();
+		const point = new THREE.Vector3(p.x, p.y, p.z);
+		this.scene.remove(bomb.mesh);
+		bomb.mesh.geometry.dispose();
+		bomb.mesh.material.dispose();
+		this.physics.removeBody(bomb.body); // before shatter(), so new shards don't start out stuck on it
+		this.addFlash(point);
+		if (building) {
+			this.shatter(building, point, BOMB_STRENGTH);
+			return;
+		}
+
+		// Hit the ground: anything whose box is within the blast's reach breaks (same reach shatter() uses).
+		const reach = THREE.MathUtils.lerp(MIN_REACH, MAX_REACH, THREE.MathUtils.clamp(BOMB_STRENGTH, 0, 1));
+		const box = new THREE.Box3();
+		for (const chunk of this.chunks.values()) {
+			for (const b of chunk.buildings) {
+				const floor = b.model.position.y;
+				box.min.set(b.x - b.width / 2, floor, b.z - b.depth / 2);
+				box.max.set(b.x + b.width / 2, floor + b.height, b.z + b.depth / 2);
+				if (box.distanceToPoint(point) <= reach) this.shatter(b, point, BOMB_STRENGTH);
+			}
+		}
+	}
+
+	/**
+	 * Break a building into shards around the spot that got hit, can be done again and again. The broken
+	 * shards fall, and so does anything no longer connected to the ground. What's left keeps standing.
+	 * @param {object} building record from this.chunks
+	 * @param {THREE.Vector3} worldPoint where the crosshair ray hit it
+	 * @param {number} strength how hard the hit is, 0..1. Stronger -> breaks farther, into more shards
+	 */
+	shatter(building, worldPoint, strength) {
+		// Shard math happens in the building's own space (feet at 0,0,0), same as its parts.
+		if (this.grapple?.building === building) this.releaseGrapple(); // what you're hooked onto just broke
+		const impact = building.model.worldToLocal(worldPoint.clone()); // clone: worldToLocal overwrites what it's given
+		if (!building.shards) { // first hit: the whole building is one piece that's still standing
+			building.shards = [{ broken: false, pieces: getSolids(building.model) }];
+		}
+
+		// Slide between the min and max by strength (clamped so something like 1.5 can't go past the max).
+		const power = THREE.MathUtils.clamp(strength, 0, 1);
+		const reach = THREE.MathUtils.lerp(MIN_REACH, MAX_REACH, power);
+
+		// More building in reach -> more to break -> more shards, and stronger hits also make smaller shards.
+		const pieces = piecesInReach(building.shards, impact, reach);
+		const shardVolume = THREE.MathUtils.lerp(WEAK_SHARD_VOLUME, STRONG_SHARD_VOLUME, power);
+		const shardCount = Math.round(THREE.MathUtils.clamp(volumeInReach(pieces, impact, reach) / shardVolume, MIN_SHARDS, MAX_SHARDS));
+
+		const seeds = pickShardSeeds(pieces, impact, shardCount, reach);
+		const standing = building.shards.find((shard) => !shard.broken);
+		const shards = breakShards(building.shards, impact, reach, seeds, pickShellSeeds(impact, reach));
+		building.shards = dropFloating(shards, standing); // parts left hanging in the air break off too
+		showShards(building.model, building.shards);
+
+		// New shards start flying away from the hit, the standing part gets rebuilt.
+		this.physics.sync(building, { center: impact, reach, speed: MAX_BLAST_SPEED * power });
+	}
+
+	handleMouseMove = (event) => {
+		if (document.pointerLockElement !== this.renderer.domElement) return; // only look while mouse is captured
+
+		// Mouse right -> turn right (negative yaw). Mouse up -> look up (positive pitch).
+		this.yaw -= event.movementX * MOUSE_SENSITIVITY;
+		this.pitch -= event.movementY * MOUSE_SENSITIVITY;
+		this.pitch = THREE.MathUtils.clamp(this.pitch, -MAX_PITCH, MAX_PITCH);
+	};
+
+	// event.code is the physical key, so WASD works on any keyboard layout hopefully but everyone should be on WASD so it's chill
+	handleKeyDown = (event) => {
+		this.keys.add(event.code);
+		if (event.code === 'KeyE' && !event.repeat && this.inTalkZone && !this.hud.isDialogOpen) {
+			this.openTalk();
+		}
+		// Debug: F breaks whatever you're aiming at right away (what clicking did before bombs).
+		if (event.code === 'KeyF' && !event.repeat && this.target) this.shatter(this.target, this.targetPoint, CLICK_STRENGTH);
+		if (event.code === 'KeyQ' && !event.repeat && !this.hud.isDialogOpen) this.toggleGrapple();
+	};
+	handleKeyUp = (event) => this.keys.delete(event.code);
+	handleBlur = () => this.keys.clear(); // if window lost focus: forget held keys so you don't keep walking
+
+	/** Open the NPC dialog: free the mouse so the box can be clicked; closing it puts you back in the game. */
+	openTalk() {
+		this.keys.clear(); // stop walking
+		document.exitPointerLock();
+		this.hud.openDialog(() => this.renderer.domElement.requestPointerLock());
+	}
+
+	/** Tear down the world and free GPU memory. Called when leaving the planet. */
+	exit() {
+		// Three.js doesn't free GPU memory on its own; every geometry and material must be disposed.
+		this.scene.traverse((obj) => {
+			if (obj.geometry) obj.geometry.dispose();
+
+			// A mesh can have one material or an array of them.
+			if (Array.isArray(obj.material)) {
+				obj.material.forEach((material) => material.dispose());
+			} else if (obj.material) {
+				obj.material.dispose();
+			}
+		});
+
+		this.scene.clear(); // remove everything from the scene so enter() starts fresh
+		this.chunks.clear(); // meshes gone now, so drop records of them too
+		this.physics.free();
+		this.physics = null;
+		this.bombs = []; // their meshes went with the scene, their bodies with the physics
+		this.flashes = [];
+		this.grapple = null; // its line went with the scene
+		this.currentChunk = null;
+		this.target = null;
+		this.targetPoint = null;
+		this.hud.setSeed(null); // the seed belongs to this planet, so don't leave it up after leaving
+		this.groundTexture.dispose(); // materials got disposed above, but not the textures they use
+
+		this.renderer.domElement.removeEventListener('click', this.handleClick);
+		document.removeEventListener('mousemove', this.handleMouseMove);
+		window.removeEventListener('keydown', this.handleKeyDown);
+		window.removeEventListener('keyup', this.handleKeyUp);
+		window.removeEventListener('blur', this.handleBlur);
+		this.keys.clear();
+		if (document.pointerLockElement) document.exitPointerLock();
+	}
+
+	onResize(width, height) {
+		this.camera.aspect = width / height;
+		this.camera.updateProjectionMatrix();
+	}
+}
+
+/**
+ * One square of the ground's faint grid, painted on a canvas: white (the material's color shows through as is) with a
+ * slightly darker line along two edges. Repeated, the lines join up into a grid.
+ * @returns {THREE.CanvasTexture}
+ */
+function createGridTexture() {
+	const size = 128;
+	const line = 3; // pixels
+	const canvas = document.createElement('canvas');
+	canvas.width = canvas.height = size;
+	const ctx = canvas.getContext('2d');
+	ctx.fillStyle = '#ffffff';
+	ctx.fillRect(0, 0, size, size);
+	ctx.fillStyle = '#ebebeb'; // about the old grid: black lines at 15% opacity
+	ctx.fillRect(0, 0, size, line); // top edge
+	ctx.fillRect(0, 0, line, size); // left edge
+
+	const texture = new THREE.CanvasTexture(canvas);
+	texture.wrapS = texture.wrapT = THREE.RepeatWrapping; // repeat past 1 instead of smearing the edge pixels
+	texture.colorSpace = THREE.SRGBColorSpace; // canvas colors are sRGB
+	return texture;
+}
