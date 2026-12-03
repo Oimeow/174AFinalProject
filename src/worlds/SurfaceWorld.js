@@ -3,6 +3,7 @@
 import * as THREE from 'three';
 import {
 	EYE_HEIGHT, WALK_SPEED, SPRINT_SPEED, FOV, SPRINT_FOV, FOV_EASE, JUMP_SPEED, MOUSE_SENSITIVITY,
+	GRAPPLE_SPEED, GRAPPLE_FOV, GRAPPLE_STOP, GRAPPLE_KEEP, AIR_DRAG,
 	CHUNK_SIZE, VIEW_DISTANCE, CHUNK_MARGIN,
 	CITY_NOISE_SCALE, CITY_EMPTY_BELOW, CITY_FULL_ABOVE, HILL_HEIGHT, HILL_SCALE, HILLS_FULL_BELOW, HILLS_GONE_ABOVE, TERRAIN_CELLS,
 	MAX_BUILDINGS_PER_CHUNK, BUILDING_GAP, TOWER_CHANCE, COTTAGE, TOWER,
@@ -29,6 +30,11 @@ const FLASH_COLOR = 0xffaa44;  // orange
 const FLASH_LIGHT = 400;       // brightness of the light it gives off at the start
 const FLASH_LIGHT_RANGE = 30;  // and how far that light reaches
 const BLINK_RATE = 4;          // bomb light blinks per second
+// Grapple
+const GRAPPLE_COLOR = 0x39ff18;                       // neon green
+const GRAPPLE_THICKNESS = 0.03;                       // rope radius (units)
+const GRAPPLE_HAND = new THREE.Vector3(0.2, -0.25, -0.3); // where the rope leaves you, in camera space: a bit right, down, ahead
+const GRAPPLE_STUCK = 0.3; // got less than this share of a pull step done (something's in the way): let go
 const NPC_POSITION = new THREE.Vector3(5, 0, -5); // in front of spawn, off to the right
 const GRID_SPACING = 2; // visual only distance between the ground grid lines
 const SPAWN_FLAT_RADIUS = 15; // ground is flat this close to spawn (the NPC stands here), hills fade in by 2.5x this
@@ -149,6 +155,8 @@ export class SurfaceWorld {
 		this.camera.position.set(0, EYE_HEIGHT + SPAWN_DROP, 0);
 		this.upSpeed = 0; // start on the ground, not mid-jump
 		this.grounded = true;
+		this.grapple = null; // { building, anchor, line, velocity } while hooked onto something
+		this.fling = new THREE.Vector3(); // sideways speed left over from a grapple, carries you through the air
 
 		this.yaw = 0;
 		this.pitch = 0;
@@ -409,18 +417,31 @@ export class SurfaceWorld {
 		if (this.keys.has('KeyD')) move.x += 1;
 
 		const moving = move.lengthSq() > 0 && !this.hud.isDialogOpen; // no walking while the dialog is up
-		const sprinting = moving && (this.keys.has('ShiftLeft') || this.keys.has('ShiftRight'));
-		if (moving) {
-			move.normalize(); // so diagonals aren't faster
-			move.applyAxisAngle(Y_AXIS, this.yaw); // rotate into world space to match where you're facing
-			move.multiplyScalar((sprinting ? SPRINT_SPEED : WALK_SPEED) * dt); // now it's how far to go this frame
+		const sprinting = moving && !this.grapple && (this.keys.has('ShiftLeft') || this.keys.has('ShiftRight'));
+		// Hooked: the rope pulls you straight at the anchor. Space lets go early, with a jump on top of your speed.
+		if (this.grapple && this.keys.has('Space') && !this.hud.isDialogOpen) {
+			this.releaseGrapple();
+			this.upSpeed += JUMP_SPEED;
 		}
+		const zipping = this.grapple ? this.pullGrapple(move, dt) : false; // false once you get there (it lets go)
 
-		// Jumping: space gives you an upward speed, the planet's gravity takes it away, until you land on something.
-		// Same JUMP_SPEED everywhere, so low gravity planets send you higher (height = JUMP_SPEED^2 / (2 * gravity)).
-		if (this.grounded && this.keys.has('Space') && !this.hud.isDialogOpen) this.upSpeed = JUMP_SPEED;
-		this.upSpeed -= this.planet.gravity * dt; // gravity changes the speed...
-		move.y = this.upSpeed * dt;               // ...and the speed changes the height
+		if (!zipping) {
+			if (moving) {
+				move.normalize(); // so diagonals aren't faster
+				move.applyAxisAngle(Y_AXIS, this.yaw); // rotate into world space to match where you're facing
+				move.multiplyScalar((sprinting ? SPRINT_SPEED : WALK_SPEED) * dt); // now it's how far to go this frame
+			}
+
+			// Jumping: space gives you an upward speed, the planet's gravity takes it away, until you land on something.
+			// Same JUMP_SPEED everywhere, so low gravity planets send you higher (height = JUMP_SPEED^2 / (2 * gravity)).
+			if (this.grounded && this.keys.has('Space') && !this.hud.isDialogOpen) this.upSpeed = JUMP_SPEED;
+			this.upSpeed -= this.planet.gravity * dt; // gravity changes the speed...
+			move.y = this.upSpeed * dt;               // ...and the speed changes the height
+
+			// Speed left over from a grapple keeps carrying you, fading a bit every second (walking adds on top).
+			move.addScaledVector(this.fling, dt);
+			this.fling.multiplyScalar(Math.exp(-AIR_DRAG * dt)); // same fade no matter the frame rate, like the FOV
+		}
 
 		// Rapier moves the player as far as it can go: it stops at walls (sliding along them), roofs, rubble, the ground.
 		const feet = this.camera.position.clone();
@@ -430,10 +451,13 @@ export class SurfaceWorld {
 		this.grounded = grounded;
 		if (grounded && this.upSpeed < 0) this.upSpeed = 0;                  // standing on something: stop falling
 		if (this.upSpeed > 0 && moved.y < move.y - 0.001) this.upSpeed = 0; // bumped your head going up: start falling
+		if (grounded) this.fling.set(0, 0, 0); // landing stops the flying, no sliding
+		// Pulled into a wall: let go, no fling. (moved is Rapier's plain {x, y, z}, not a THREE vector, so no .length())
+		if (zipping && Math.hypot(moved.x, moved.y, moved.z) < move.length() * GRAPPLE_STUCK) this.releaseGrapple(false);
 
-		// Sprinting widens the view. It slides there a bit each frame instead of jumping (1 - e^(-k*dt) is the same
-		// slide no matter the frame rate).
-		const fov = sprinting ? SPRINT_FOV : FOV;
+		// Sprinting widens the view, zipping along the rope even more. It slides there a bit each frame instead of
+		// jumping (1 - e^(-k*dt) is the same slide no matter the frame rate).
+		const fov = zipping ? GRAPPLE_FOV : sprinting ? SPRINT_FOV : FOV;
 		if (Math.abs(this.camera.fov - fov) > 0.01) {
 			this.camera.fov += (fov - this.camera.fov) * (1 - Math.exp(-FOV_EASE * dt));
 			this.camera.updateProjectionMatrix();
@@ -455,6 +479,78 @@ export class SurfaceWorld {
 		// 'YXZ' = turn (yaw) first, then tilt (pitch), so looking up/down never tips the horizon sideways.
 
 		this.camera.rotation.set(this.pitch, this.yaw, 0, 'YXZ');
+		this.updateGrappleLine(); // after the camera's final spot and turn, so the rope stays stuck to your hand
+	}
+
+	/** Q: hook onto the highlighted building at the spot you're aiming at, or let go if already hooked. */
+	toggleGrapple() {
+		if (this.grapple) {
+			this.releaseGrapple();
+			return;
+		}
+		if (!this.target) return; // nothing highlighted, nothing to hook onto
+
+		// A thin cylinder, not a THREE.Line: WebGL draws lines 1 pixel wide no matter what. It's 1 unit long, standing
+		// up along y; updateGrappleLine() stretches and turns it to reach from hand to anchor every frame.
+		// Basic material = no lighting, so it glows the same flat green from every side. No fog, so it stays bright far off.
+		const geometry = new THREE.CylinderGeometry(GRAPPLE_THICKNESS, GRAPPLE_THICKNESS, 1, 6); // 6 sides is plenty this thin
+		const line = new THREE.Mesh(geometry, new THREE.MeshBasicMaterial({ color: GRAPPLE_COLOR, fog: false }));
+		this.scene.add(line);
+		// clone: targetPoint gets overwritten every frame as you look around, the anchor has to stay put
+		// velocity: how fast the rope is pulling you, saved so you keep flying that way when you let go
+		this.grapple = { building: this.target, anchor: this.targetPoint.clone(), line, velocity: new THREE.Vector3() };
+	}
+
+	/**
+	 * Hooked: one frame of getting pulled straight at the anchor, full speed right away, no gravity.
+	 * Getting there lets go, and you keep flying.
+	 * @param {THREE.Vector3} move gets overwritten with this frame's step, in world space
+	 * @param {number} dt seconds since last frame
+	 * @returns {boolean} true if still being pulled
+	 */
+	pullGrapple(move, dt) {
+		const toAnchor = this.grapple.anchor.clone().sub(this.camera.position);
+		const left = toAnchor.length() - GRAPPLE_STOP; // how much farther to go
+		if (left <= 0) {
+			this.releaseGrapple(); // made it
+			this.upSpeed += JUMP_SPEED; // ...and hop at the end, so you pop up onto ledges instead of sliding down the wall
+			return false;
+		}
+		toAnchor.normalize(); // just the direction now (length 1)
+		this.grapple.velocity.copy(toAnchor).multiplyScalar(GRAPPLE_SPEED);
+		move.copy(toAnchor).multiplyScalar(Math.min(GRAPPLE_SPEED * dt, left)); // last step only goes the rest of the way
+		this.upSpeed = 0;
+		return true;
+	}
+
+	/**
+	 * Let go of the rope.
+	 * @param {boolean} keepMomentum keep flying the way you were pulled (some of that speed, GRAPPLE_KEEP)
+	 */
+	releaseGrapple(keepMomentum = true) {
+		if (!this.grapple) return;
+		if (keepMomentum) {
+			const v = this.grapple.velocity.clone().multiplyScalar(GRAPPLE_KEEP);
+			this.fling.set(v.x, 0, v.z); // sideways part: fades in the air (AIR_DRAG)
+			this.upSpeed = v.y;          // up/down part: gravity takes care of it, like a jump
+		}
+		this.scene.remove(this.grapple.line);
+		this.grapple.line.geometry.dispose();
+		this.grapple.line.material.dispose();
+		this.grapple = null;
+	}
+
+	/** Move the rope's ends: one at your hand (follows the camera), one at the anchor. */
+	updateGrappleLine() {
+		if (!this.grapple) return;
+		this.camera.updateMatrixWorld(); // the camera just moved/turned this frame, refresh before using it
+		const hand = this.camera.localToWorld(GRAPPLE_HAND.clone()); // camera space -> world space
+		const { anchor, line } = this.grapple;
+		const toAnchor = anchor.clone().sub(hand);
+		const length = toAnchor.length();
+		line.position.copy(hand).addScaledVector(toAnchor, 0.5);                 // the cylinder's middle goes halfway between
+		line.scale.set(1, length, 1);                                            // stretch 1 unit long -> the full distance
+		line.quaternion.setFromUnitVectors(Y_AXIS, toAnchor.divideScalar(length)); // turn its "up" to point at the anchor
 	}
 
 	/** Find the building under the crosshair (within TARGET_RANGE) and highlight it. */
@@ -595,6 +691,7 @@ export class SurfaceWorld {
 	 */
 	shatter(building, worldPoint, strength) {
 		// Shard math happens in the building's own space (feet at 0,0,0), same as its parts.
+		if (this.grapple?.building === building) this.releaseGrapple(); // what you're hooked onto just broke
 		const impact = building.model.worldToLocal(worldPoint.clone()); // clone: worldToLocal overwrites what it's given
 		if (!building.shards) { // first hit: the whole building is one piece that's still standing
 			building.shards = [{ broken: false, pieces: getSolids(building.model) }];
@@ -636,6 +733,7 @@ export class SurfaceWorld {
 		}
 		// Debug: F breaks whatever you're aiming at right away (what clicking did before bombs).
 		if (event.code === 'KeyF' && !event.repeat && this.target) this.shatter(this.target, this.targetPoint, CLICK_STRENGTH);
+		if (event.code === 'KeyQ' && !event.repeat && !this.hud.isDialogOpen) this.toggleGrapple();
 	};
 	handleKeyUp = (event) => this.keys.delete(event.code);
 	handleBlur = () => this.keys.clear(); // if window lost focus: forget held keys so you don't keep walking
@@ -667,6 +765,7 @@ export class SurfaceWorld {
 		this.physics = null;
 		this.bombs = []; // their meshes went with the scene, their bodies with the physics
 		this.flashes = [];
+		this.grapple = null; // its line went with the scene
 		this.currentChunk = null;
 		this.target = null;
 		this.targetPoint = null;

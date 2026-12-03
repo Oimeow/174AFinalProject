@@ -16,6 +16,11 @@ export const FOV = 75;                   // camera's field of view, degrees (top
 export const SPRINT_FOV = 100;            // ...while sprinting: wider feels faster
 export const FOV_EASE = 8;               // how quickly the view widens/narrows (bigger = snappier)
 export const JUMP_SPEED = 7;             // units/s upward when you jump, same on every planet (at 5 gravity: ~4.9 high, onto cottage roofs)
+export const GRAPPLE_SPEED = 25;         // units/s the grapple pulls you at, full speed right away
+export const GRAPPLE_FOV = SPRINT_FOV + 5; // view while being pulled
+export const GRAPPLE_STOP = 1.5;         // the pull ends this far (units) from the spot you hooked onto
+export const GRAPPLE_KEEP = 0.6;         // share of the pull's speed you keep flying with after letting go (1 = all of it)
+export const AIR_DRAG = 1;               // how fast that leftover speed fades in the air (bigger = fades faster, 0 = never)
 export const MOUSE_SENSITIVITY = 0.002;  // radians of turn per pixel of mouse movement (approx, seems like it works well)
 
 // world chunks
