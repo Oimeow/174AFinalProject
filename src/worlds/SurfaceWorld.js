@@ -35,6 +35,10 @@ const GRAPPLE_COLOR = 0x39ff18;                       // neon green
 const GRAPPLE_THICKNESS = 0.03;                       // rope radius (units)
 const GRAPPLE_HAND = new THREE.Vector3(0.2, -0.25, -0.3); // where the rope leaves you, in camera space: a bit right, down, ahead
 const GRAPPLE_STUCK = 0.3; // got less than this share of a pull step done (something's in the way): let go
+// Climbing onto the roof at the end of a pull (roofs stick out past the walls, so you'd bonk your head otherwise)
+const MANTLE_BELOW_TOP = 1;  // hooked this close below the top of the walls (or anywhere above) -> climb on
+const MANTLE_CLOSE = 3;      // ...and only if you're this close to the hook (not blocked halfway there)
+const MANTLE_INWARD = 1;     // you land this far in from the hook, toward the building's middle
 const NPC_POSITION = new THREE.Vector3(5, 0, -5); // in front of spawn, off to the right
 const GRID_SPACING = 2; // visual only distance between the ground grid lines
 const SPAWN_FLAT_RADIUS = 15; // ground is flat this close to spawn (the NPC stands here), hills fade in by 2.5x this
@@ -452,8 +456,11 @@ export class SurfaceWorld {
 		if (grounded && this.upSpeed < 0) this.upSpeed = 0;                  // standing on something: stop falling
 		if (this.upSpeed > 0 && moved.y < move.y - 0.001) this.upSpeed = 0; // bumped your head going up: start falling
 		if (grounded) this.fling.set(0, 0, 0); // landing stops the flying, no sliding
-		// Pulled into a wall: let go, no fling. (moved is Rapier's plain {x, y, z}, not a THREE vector, so no .length())
-		if (zipping && Math.hypot(moved.x, moved.y, moved.z) < move.length() * GRAPPLE_STUCK) this.releaseGrapple(false);
+		// Pulled into something (often the roof sticking out over your head): climb on if you're at the top, otherwise
+		// let go, no fling. (moved is Rapier's plain {x, y, z}, not a THREE vector, so no .length())
+		if (zipping && Math.hypot(moved.x, moved.y, moved.z) < move.length() * GRAPPLE_STUCK && !this.mantle()) {
+			this.releaseGrapple(false);
+		}
 
 		// Sprinting widens the view, zipping along the rope even more. It slides there a bit each frame instead of
 		// jumping (1 - e^(-k*dt) is the same slide no matter the frame rate).
@@ -511,15 +518,50 @@ export class SurfaceWorld {
 	pullGrapple(move, dt) {
 		const toAnchor = this.grapple.anchor.clone().sub(this.camera.position);
 		const left = toAnchor.length() - GRAPPLE_STOP; // how much farther to go
-		if (left <= 0) {
-			this.releaseGrapple(); // made it
-			this.upSpeed += JUMP_SPEED; // ...and hop at the end, so you pop up onto ledges instead of sliding down the wall
+		if (left <= 0) { // made it
+			if (this.mantle()) return false; // hooked near the top: climb onto the roof
+			this.releaseGrapple();
+			this.upSpeed += JUMP_SPEED; // otherwise hop at the end
 			return false;
 		}
 		toAnchor.normalize(); // just the direction now (length 1)
 		this.grapple.velocity.copy(toAnchor).multiplyScalar(GRAPPLE_SPEED);
 		move.copy(toAnchor).multiplyScalar(Math.min(GRAPPLE_SPEED * dt, left)); // last step only goes the rest of the way
 		this.upSpeed = 0;
+		return true;
+	}
+
+	/**
+	 * End of a pull near the top of a building: put the player up on its roof, like climbing over a ledge.
+	 *
+	 *        ___ roof ___          1. a spot MANTLE_INWARD in from the hook, toward the building's middle
+	 *       /      ↓ 2    \        2. look straight down from high above it for the roof (or whatever's there)
+	 *      /   you go here \       3. stand there
+	 *     ✕ hook
+	 *     |   building     |
+	 *
+	 * @returns {boolean} true if it climbed you up (and let go of the rope), false if this wasn't a climb
+	 */
+	mantle() {
+		const { anchor, building } = this.grapple;
+		const wallTop = building.model.position.y + building.height;
+		if (anchor.y < wallTop - MANTLE_BELOW_TOP) return false;                    // hooked too low on the wall
+		if (this.camera.position.distanceTo(anchor) > MANTLE_CLOSE) return false;   // blocked far from the hook
+
+		// Toward the middle of the building, flat (no up/down), but not past the middle on small buildings.
+		const inward = new THREE.Vector3(building.x - anchor.x, 0, building.z - anchor.z);
+		inward.setLength(Math.min(MANTLE_INWARD, inward.length()));
+		const x = anchor.x + inward.x;
+		const z = anchor.z + inward.z;
+
+		// High enough to start above any roof (cottage ridges and roof boxes are only a few units up).
+		const top = this.physics.surfaceBelow(x, wallTop + 10, z, 20);
+		if (top === null || top < wallTop - MANTLE_BELOW_TOP) return false; // no roof there (blown off?): normal ending
+
+		this.releaseGrapple(false);
+		this.camera.position.set(x, top + SPAWN_DROP + EYE_HEIGHT, z); // a hair above it, like spawning (see enter())
+		this.upSpeed = 0;
+		this.fling.set(0, 0, 0);
 		return true;
 	}
 

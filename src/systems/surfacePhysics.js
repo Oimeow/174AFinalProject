@@ -138,6 +138,21 @@ export class ShardPhysics {
 		this.world.removeCollider(collider, true);
 	}
 
+	/**
+	 * The first thing straight below a point (roof, ground, rubble...), not counting the player.
+	 * @param {number} x
+	 * @param {number} y start this high
+	 * @param {number} z
+	 * @param {number} depth look this far down
+	 * @returns {number|null} how high that surface is, or null if nothing's there
+	 */
+	surfaceBelow(x, y, z, depth) {
+		const ray = new RAPIER.Ray({ x, y, z }, { x: 0, y: -1, z: 0 });
+		// true = solid: starting inside something counts as hitting it right away. this.player = skip the player's capsule.
+		const hit = this.world.castRay(ray, depth, true, undefined, undefined, this.player);
+		return hit ? y - hit.timeOfImpact : null;
+	}
+
 	/** Take a body (and its colliders) out of the world. */
 	removeBody(body) {
 		this.world.removeRigidBody(body);
