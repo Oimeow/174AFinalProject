@@ -8,13 +8,19 @@ import {
 	CITY_NOISE_SCALE, CITY_EMPTY_BELOW, CITY_FULL_ABOVE, HILL_HEIGHT, HILL_SCALE, HILLS_FULL_BELOW, HILLS_GONE_ABOVE, TERRAIN_CELLS,
 	MAX_BUILDINGS_PER_CHUNK, BUILDING_GAP, TOWER_CHANCE, COTTAGE, TOWER,
 	TARGET_RANGE, MIN_REACH, MAX_REACH, WEAK_SHARD_VOLUME, STRONG_SHARD_VOLUME, MIN_SHARDS, MAX_SHARDS, CLICK_STRENGTH, MAX_BLAST_SPEED,
-	THROW_SPEED, BOMB_RADIUS, BOMB_STRENGTH,
+	THROW_SPEED, BOMB_RADIUS, BOMB_STRENGTH, PC_RAM_GOAL,
 } from '../constants.js';
 import { breakShards, pickShardSeeds, pickShellSeeds, piecesInReach, volumeInReach } from '../systems/fracture.js';
 import { SimplexNoise } from 'three/examples/jsm/math/SimplexNoise.js';
 import { createRandom, chunkSeed } from '../systems/random.js';
 import { ShardPhysics } from '../systems/surfacePhysics.js';
 import { dropFloating } from '../systems/support.js';
+import { isDestroyed, updateDamage, volumeOfPieces } from '../systems/damage.js';
+import { loadState } from '../state.js';
+import {
+	offerFor, acceptTask, taskBuildingDestroyed, isTaskDone, claimReward, failTask, ramOf,
+	offerText, reminderText, doneText, noTasksText, objectiveText,
+} from '../systems/tasks.js';
 import { createNpc, TALK_RADIUS } from '../models/npc.js';
 import { createCottage, createTower, disposeBuilding, getSolids, setBuildingHighlight, showShards } from '../models/building.js';
 
@@ -63,7 +69,7 @@ const DEFAULT_PARAMS = {
 		0x72879c, // blue steel
 		0xb3b8bc, // aluminum
 	],
-	gravity: 5, // units/s^2 (Earth is 9.8, lower is floatier: higher jumps, slower falling shards)
+	gravity: 7, // units/s^2 (Earth is 9.8, lower is floatier: higher jumps, slower falling shards)
 	seed: 1, // same seed -> same building layout
 	name: 'PLANET', // shown in the HUD
 };
@@ -114,6 +120,11 @@ export class SurfaceWorld {
 		this.physics = new ShardPhysics(planet.gravity);
 		this.hud.setPlanet(planet.name);
 		this.hud.setSeed(planet.seed);
+
+		// The saved game (RAM, current task). Loaded fresh on every landing, since the space page may have changed it.
+		this.state = loadState();
+		this.hud.setRam(ramOf(this.state));
+		this.showTask();
 
 		this.scene.background = new THREE.Color(planet.skyColor);
 		// Fully fogged by the edge of the loaded area, so chunks popping in/out out there are never seen.
@@ -737,6 +748,7 @@ export class SurfaceWorld {
 		const impact = building.model.worldToLocal(worldPoint.clone()); // clone: worldToLocal overwrites what it's given
 		if (!building.shards) { // first hit: the whole building is one piece that's still standing
 			building.shards = [{ broken: false, pieces: getSolids(building.model) }];
+			building.startVolume = volumeOfPieces(building.shards[0].pieces); // what 0% damage looks like
 		}
 
 		// Slide between the min and max by strength (clamped so something like 1.5 can't go past the max).
@@ -753,6 +765,12 @@ export class SurfaceWorld {
 		const shards = breakShards(building.shards, impact, reach, seeds, pickShellSeeds(impact, reach));
 		building.shards = dropFloating(shards, standing); // parts left hanging in the air break off too
 		showShards(building.model, building.shards);
+		const wasDestroyed = isDestroyed(building);
+		updateDamage(building); // once per hit, remembered on the building
+		if (!wasDestroyed && isDestroyed(building)) { // this hit knocked it down: counts once, never again
+			taskBuildingDestroyed(this.state);
+			this.showTask();
+		}
 
 		// New shards start flying away from the hit, the standing part gets rebuilt.
 		this.physics.sync(building, { center: impact, reach, speed: MAX_BLAST_SPEED * power });
@@ -784,11 +802,54 @@ export class SurfaceWorld {
 	openTalk() {
 		this.keys.clear(); // stop walking
 		document.exitPointerLock();
-		this.hud.openDialog(() => this.renderer.domElement.requestPointerLock());
+		const onClose = () => this.renderer.domElement.requestPointerLock(); // back to the game
+		const { state } = this;
+		const seed = this.planet.seed;
+		const task = state.task;
+
+		// Finished: hand over the RAM.
+		if (task && isTaskDone(task)) {
+			const gb = claimReward(state, seed);
+			this.hud.setRam(ramOf(state));
+			this.showTask();
+			this.hud.openDialog({ text: doneText(task), detail: `+${gb} GB  →  RAM ${ramOf(state)} / ${PC_RAM_GOAL} GB`, onClose });
+			return;
+		}
+
+		// Still working on it: a reminder.
+		if (task) {
+			this.hud.openDialog({ text: reminderText(task), onClose });
+			return;
+		}
+
+		// Free: offer the planet's next task, if it has any left.
+		const offer = offerFor(state, seed);
+		if (!offer) {
+			this.hud.openDialog({ text: noTasksText(), onClose });
+			return;
+		}
+		this.hud.openDialog({
+			text: offerText(offer, state, seed),
+			detail: `Reward: ${offer.reward} GB RAM`,
+			buttons: [
+				{ label: 'Accept', onClick: () => { acceptTask(state, offer, seed); this.showTask(); } },
+				{ label: 'Not now' },
+			],
+			onClose,
+		});
+	}
+
+	/** Put the current task's goal on the HUD (or clear it if there's no task). */
+	showTask() {
+		this.hud.setObjective(this.state.task ? objectiveText(this.state.task) : null);
 	}
 
 	/** Tear down the world and free GPU memory. Called when leaving the planet. */
 	exit() {
+		// Leaving with a task not handed in fails it (even a finished one: hand it in first).
+		failTask(this.state, this.planet.seed);
+		this.hud.setObjective(null);
+
 		// Three.js doesn't free GPU memory on its own; every geometry and material must be disposed.
 		this.scene.traverse((obj) => {
 			if (obj.geometry) obj.geometry.dispose();

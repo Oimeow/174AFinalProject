@@ -3,6 +3,10 @@
 // can have separate constants within this file for space and surface world, should be pretty short of a file anyways
 // Scale: a person is 2 units tall.
 
+// ---- Whole game ----
+
+export const PC_RAM_GOAL = 16;           // GB of RAM the PC needs: collecting this much wins
+
 // ---- Surface world ----
 
 // movement
@@ -58,6 +62,7 @@ export const MIN_SHARDS = 5;             // limits on how many shards one hit ma
 export const MAX_SHARDS = 120;
 export const MAX_BLAST_SPEED = 100;       // how fast (units/s) shards right at the hit fly away from it at strength 1
 export const CLICK_STRENGTH = 0.5;       // strength of a click, 0..1
+export const DESTROYED_AT = 0.6;         // a building counts as knocked down once this much of it (by volume) is gone
 
 // bombs
 export const THROW_SPEED = 20;           // units/s a bomb leaves your hand at, toward where you're looking
