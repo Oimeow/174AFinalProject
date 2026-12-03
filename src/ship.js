@@ -21,7 +21,7 @@ export class Ship
      * @param {number} trailColor
      * @param {number} trailLength max trail points
      */
-    constructor({ mesh, thrust = 20, mass = 1, turnRate = 1.5, drag = 0, maxSpeed = 30, orbitSpeed = 0.005, trailColor = 0xffffff, trailLength = 100 } = {})
+    constructor({ mesh, thrust = 20, mass = 1, turnRate = 1.5, drag = 0, maxSpeed = 30, orbitSpeed = 0.005, initialFuel = 1000, maxFuel = 1000, trailColor = 0xffffff, trailLength = 100 } = {})
     {
         this.thrust = thrust;
         this.mass = mass;
@@ -29,6 +29,8 @@ export class Ship
         this.drag = drag;
         this.maxSpeed = maxSpeed;
         this.orbitSpeed = orbitSpeed;
+        this.fuelLevel = initialFuel;
+        this.maxFuelLevel = maxFuel;
 
         this.mesh = mesh ?? Ship.defaultMesh();
 
@@ -107,14 +109,19 @@ export class Ship
      */
     update(dt)
     {
+        console.log("current fuel:", this.fuelLevel);
         const k = this.keys;
         this.yaw += (k.has("ArrowLeft") - k.has("ArrowRight")) * this.turnRate * dt;
         this.pitch = 0;
         this.rotation.set(this.pitch, this.yaw, 0, "YXZ");
 
         const throttle = k.has("KeyW") - k.has("KeyS");
-        if (throttle)
+        if (throttle && (this.fuelLevel > 0.0)) {   // throttle cannot be used if there is no fuel
             this.velocity.addScaledVector(this.getForward(), (throttle * this.thrust / this.mass) * dt);
+            
+            this.fuelLevel -= Math.abs(throttle * this.thrust) * dt;    // consume fuel as throttle is used
+            if (this.fuelLevel < 0) this.fuelLevel = 0; // just to keep the numbers clean
+        }
 
         if (this.drag) this.velocity.multiplyScalar(Math.exp(-this.drag * dt));
         if (this.velocity.lengthSq() > this.maxSpeed ** 2) this.velocity.setLength(this.maxSpeed);
@@ -134,6 +141,15 @@ export class Ship
 
         if (k.has("KeyC")) this.resetOrbit();
         this.updateBounds();
+    }
+
+    /**
+     * Refuel the ship with a given amount
+     * @param {Number} fuelAmt the amount of fuel to add to the ship 
+     */
+    refuel(fuelAmt) {
+        this.fuelLevel += fuelAmt;
+        if (this.fuelLevel > this.maxFuelLevel) this.fuelLevel = this.maxFuelLevel;
     }
 
     /** Recompute this.bounds from the mesh's current world transform. */
