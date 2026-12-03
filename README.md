@@ -11,3 +11,27 @@ Kevin Wong (rectangles@ucla.edu | 806222091 | kwong05)
 $ npm install vite
 $ npx vite
 ```
+
+## Playing the game
+There are two contexts that you'll play in: in space and on the surface of a planet.
+
+### Space
+### Controls
+Use `W` and `S` to control acceleration.
+
+Use `LeftArrow` and `Rightarrow` to point the spaceship.
+
+You can use the mouse to control the camera, which follows the spaceship.
+
+To land on a planet, approach and stay near it using the above controls. The screen will fade to white before transitioning to the planet's surface.
+
+Being too close to the Sun will restart the game.
+
+### Surface
+Use `WASD` and the mouse to move the player.
+
+Use `E` to interact wtih NPCs.
+
+Use `MOUSE1` to launch explosives, `F` to shatter/punch nearby objects, and `Q` to grapple onto a nearby building, 
+
+Return to your spaceship with `L`.
