@@ -158,7 +158,7 @@ export function isColliding(object1, object2) {
  * @returns a THREE sphere mesh
  */
 export function createCameraSphere(camera) {
-	let SphereGeometry = new THREE.SphereGeometry(2, 4, 4);
+	let SphereGeometry = new THREE.SphereGeometry(2, 16, 16);
 	let SphereMaterial = new THREE.MeshBasicMaterial({
 		color: 0xFFFFFF, transparent: true,
 		opacity: 0.0,
