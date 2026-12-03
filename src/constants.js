@@ -63,6 +63,7 @@ export const MAX_SHARDS = 120;
 export const MAX_BLAST_SPEED = 100;       // how fast (units/s) shards right at the hit fly away from it at strength 1
 export const CLICK_STRENGTH = 0.5;       // strength of a click, 0..1
 export const DESTROYED_AT = 0.6;         // a building counts as knocked down once this much of it (by volume) is gone
+export const CLEAN_JOB_LIMIT = 0.25;     // clean job: breaking this much of a neighbor fails it (a scratch is fine)
 
 // bombs
 export const THROW_SPEED = 20;           // units/s a bomb leaves your hand at, toward where you're looking

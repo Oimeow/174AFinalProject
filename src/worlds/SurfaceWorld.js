@@ -15,14 +15,16 @@ import { SimplexNoise } from 'three/examples/jsm/math/SimplexNoise.js';
 import { createRandom, chunkSeed } from '../systems/random.js';
 import { ShardPhysics } from '../systems/surfacePhysics.js';
 import { dropFloating } from '../systems/support.js';
-import { isDestroyed, updateDamage, volumeOfPieces } from '../systems/damage.js';
+import { damageOf, isDestroyed, updateDamage, volumeOfPieces } from '../systems/damage.js';
 import { loadState } from '../state.js';
 import {
-	offerFor, acceptTask, taskBuildingDestroyed, taskBombThrown, isTaskDone, claimReward, failTask, ramOf,
-	offerText, reminderText, doneText, noTasksText, objectiveText, budgetFailedText,
+	offerFor, acceptTask, taskBuildingDestroyed, taskBuildingDamaged, taskBombThrown, taskMarkerReached, isTaskDone,
+	claimReward, failTask, ramOf, offerText, reminderText, doneText, noTasksText, objectiveText, failedText,
+	needsOf, markerTargetOf,
 } from '../systems/tasks.js';
 import { createNpc, TALK_RADIUS } from '../models/npc.js';
-import { createCottage, createTower, disposeBuilding, getSolids, setBuildingHighlight, showShards } from '../models/building.js';
+import { createCottage, createTower, disposeBuilding, getSolids, setBuildingHighlight, setBuildingTint, showShards } from '../models/building.js';
+import { createBeam } from '../models/marker.js';
 
 const Y_AXIS = new THREE.Vector3(0, 1, 0);
 const MAX_PITCH = Math.PI / 2 - 0.01; // slightly less than straight up/down so the view can't flip over
@@ -48,9 +50,24 @@ const MANTLE_INWARD = 1;     // you land this far in from the hook, toward the b
 const NPC_POSITION = new THREE.Vector3(5, 0, -5); // in front of spawn, off to the right
 const GRID_SPACING = 2; // visual only distance between the ground grid lines
 const SPAWN_FLAT_RADIUS = 15; // ground is flat this close to spawn (the NPC stands here), hills fade in by 2.5x this
+// Task markers
+const TARGET_NEAREST = 25;  // a hit job's building is at least this far from the NPC (not right next to it)...
+const TARGET_FARTHEST = 60; // ...and at most this far: chunks this close to the NPC are always loaded when you're talking to it
+const NPC_HEIGHT = 2;       // for where the marker label floats once a task is done and the beam is on the NPC
+const MARKER_ABOVE = 1.5;   // the label floats this far above the top of what's marked
+const MARKER_EDGE = 0.9;    // off screen, the label sticks this far out toward the screen edge (1 = right at the edge)
+const NEIGHBOR_GAP = 6;     // clean job: buildings whose walls are this close to the target's are its neighbors
+const ROOF_HOP_MIN = 6;     // roof run: the next roof is the closest one at least this far from the last (not the same spot)
+const ON_ROOF_SLACK = 0.5;  // roof run: feet this close below the top of the walls (or higher) and over the footprint = on it
+const SCOUT_NEAREST = 120;  // scout: the spot is this far from the NPC...
+const SCOUT_FARTHEST = 220; // ...up to this far
+const SCOUT_REACH = 4;      // scout: get this close (on the ground) to count
 
 /** Map key for a chunk, e.g. chunkKey(3, -2) -> "3,-2". */
 const chunkKey = (cx, cz) => `${cx},${cz}`;
+
+/** What a task saves about the building it marks: plain numbers only, since it goes into the save (see state.js). */
+const targetOf = (b) => ({ cx: b.cx, cz: b.cz, index: b.index, kind: b.kind, x: b.x, y: b.model.position.y, z: b.z, height: b.height });
 
 const SCREEN_CENTER = new THREE.Vector2(0, 0); // the crosshair, in Three.js screen coords (-1..1 on each axis, 0,0 = middle)
 
@@ -164,6 +181,12 @@ export class SurfaceWorld {
 		this.scene.add(this.npc);
 		this.talkZoneCenter = this.npc.userData.talkZone.getWorldPosition(new THREE.Vector3()); // NPC never moves, so compute once
 		this.inTalkZone = false;
+
+		// The task marker: one beam, moved to whatever the task points at (hidden when there's nothing). See updateMarker().
+		this.beam = createBeam();
+		this.beam.visible = false;
+		this.scene.add(this.beam);
+		this.tinted = new Map(); // building models tinted for the task right now: model -> 'target' | 'protect'
 
 		// Start in the center of the map, a hair above the ground: starting exactly on it puts you inside Rapier's
 		// skin, and then you sink right through.
@@ -394,7 +417,9 @@ export class SurfaceWorld {
 				: createCottage(width, depth, height, color, styleRng);
 			model.position.set(x, this.floorHeight(x, z, width, depth), z); // the model's feet are at its y = 0
 			this.scene.add(model);
-			const building = { model, kind: isTower ? 'tower' : 'cottage', x, z, width, depth, height }; // kind: for "towers only" tasks
+			// kind: for "towers only" tasks. cx, cz, index: which building this is, so a task can find it again after the
+			// chunk unloads and comes back (same seed -> same buildings in the same order).
+			const building = { model, kind: isTower ? 'tower' : 'cottage', cx, cz, index: chunk.buildings.length, x, z, width, depth, height };
 			model.userData.building = building; // so a raycast hit on the model can find its record (same idea as the NPC's talkZone)
 			chunk.buildings.push(building);
 			this.physics.addBuilding(building, getSolids(model)); // so you can't walk through it
@@ -498,6 +523,8 @@ export class SurfaceWorld {
 
 		this.camera.rotation.set(this.pitch, this.yaw, 0, 'YXZ');
 		this.updateGrappleLine(); // after the camera's final spot and turn, so the rope stays stuck to your hand
+		this.checkMarkerReached();
+		this.updateMarker(); // after the camera too, so the label sits right on the beam
 	}
 
 	/** Q: hook onto the highlighted building at the spot you're aiming at, or let go if already hooked. */
@@ -652,8 +679,7 @@ export class SurfaceWorld {
 		this.bombs.push({ mesh, body });
 
 		// A bomb budget task counts every throw; one past the budget fails it.
-		if (taskBombThrown(this.state, this.planet.seed)) this.hud.setObjective(budgetFailedText());
-		else this.showTask(); // bombs left went down
+		this.showTask(taskBombThrown(this.state, this.planet.seed));
 	}
 
 	/** Blow up the bombs that hit a building or the ground since last frame, move the rest's meshes to their bodies. */
@@ -771,10 +797,12 @@ export class SurfaceWorld {
 		showShards(building.model, building.shards);
 		const wasDestroyed = isDestroyed(building);
 		updateDamage(building); // once per hit, remembered on the building
-		if (!wasDestroyed && isDestroyed(building)) { // this hit knocked it down: counts once, never again
-			taskBuildingDestroyed(this.state, building);
-			this.showTask();
+		const seed = this.planet.seed;
+		let failed = taskBuildingDamaged(this.state, building, damageOf(building), seed); // clean job: was it a neighbor?
+		if (!failed && !wasDestroyed && isDestroyed(building)) { // this hit knocked it down: counts once, never again
+			failed = taskBuildingDestroyed(this.state, building, seed);
 		}
+		if (failed || this.state.task) this.showTask(failed); // progress or a fail changed the goal line
 
 		// New shards start flying away from the hit, the standing part gets rebuilt.
 		this.physics.sync(building, { center: impact, reach, speed: MAX_BLAST_SPEED * power });
@@ -828,8 +856,10 @@ export class SurfaceWorld {
 			return;
 		}
 
-		// Free: offer the planet's next task, if it has any left.
-		const offer = offerFor(state, seed);
+		// Free: offer the planet's next task, if it has any left. Some need buildings near the NPC to mark.
+		const candidates = this.targetCandidates();
+		const offer = offerFor(state, seed, candidates.length > 0);
+		if (offer) this.fillTargets(offer, candidates);
 		if (!offer) {
 			this.hud.openDialog({ text: noTasksText(seed), onClose });
 			return;
@@ -845,9 +875,195 @@ export class SurfaceWorld {
 		});
 	}
 
-	/** Put the current task's goal on the HUD (or clear it if there's no task). */
-	showTask() {
-		this.hud.setObjective(this.state.task ? objectiveText(this.state.task) : null);
+	/**
+	 * Buildings a hit job can mark: standing, between TARGET_NEAREST and TARGET_FARTHEST from the NPC.
+	 * Sorted by chunk and index, so the same pick number gives the same building no matter what order chunks loaded in.
+	 * @returns {object[]} building records
+	 */
+	targetCandidates() {
+		const list = [];
+		for (const chunk of this.chunks.values()) {
+			for (const b of chunk.buildings) {
+				const distance = Math.hypot(b.x - NPC_POSITION.x, b.z - NPC_POSITION.z);
+				if (distance >= TARGET_NEAREST && distance <= TARGET_FARTHEST && !isDestroyed(b)) list.push(b);
+			}
+		}
+		return list.sort((a, b) => a.cx - b.cx || a.cz - b.cz || a.index - b.index);
+	}
+
+	/**
+	 * Fill in what a task needs from the world (see `needs` in tasks.js). All picks come from offer.pick and sorted
+	 * lists, so the same task always gets the same buildings / spot.
+	 * @param {object} offer from offerFor()
+	 * @param {object[]} candidates from targetCandidates()
+	 */
+	fillTargets(offer, candidates) {
+		const needs = needsOf(offer);
+		if (!needs) return;
+		if (needs === 'spot') {
+			offer.target = this.scoutSpot(offer.pick);
+			return;
+		}
+		// A clean job is only a challenge with neighbors around, so pick from the buildings that have some (if any do).
+		const crowded = needs === 'neighbors' ? candidates.filter((b) => this.neighborsOf(b).length > 0) : [];
+		const pool = crowded.length > 0 ? crowded : candidates;
+		const first = pool[Math.floor(offer.pick * pool.length)];
+		offer.target = targetOf(first);
+		if (needs === 'neighbors') {
+			offer.neighbors = this.neighborsOf(first).map(targetOf);
+		}
+		if (needs === 'roofs') {
+			// Hop from roof to roof: each next one is the closest that isn't right on top of the last.
+			const roofs = [first];
+			while (roofs.length < offer.goal) {
+				const last = roofs[roofs.length - 1];
+				const gap = (b) => Math.hypot(b.x - last.x, b.z - last.z);
+				const next = candidates
+					.filter((b) => !roofs.includes(b) && gap(b) >= ROOF_HOP_MIN)
+					.sort((a, b) => gap(a) - gap(b))[0];
+				if (!next) break; // ran out: a shorter run
+				roofs.push(next);
+			}
+			offer.targets = roofs.map(targetOf);
+			offer.goal = roofs.length;
+			delete offer.target; // roof runs use the list (markerTargetOf picks the current one)
+		}
+	}
+
+	/**
+	 * Buildings whose walls are within NEIGHBOR_GAP of this one's (gap between the two footprints).
+	 * @param {object} building record
+	 * @returns {object[]} records, sorted like targetCandidates()
+	 */
+	neighborsOf(building) {
+		const list = [];
+		for (const chunk of this.chunks.values()) {
+			for (const b of chunk.buildings) {
+				if (b === building) continue;
+				const gapX = Math.abs(b.x - building.x) - (b.width + building.width) / 2;
+				const gapZ = Math.abs(b.z - building.z) - (b.depth + building.depth) / 2;
+				if (Math.max(gapX, gapZ) <= NEIGHBOR_GAP) list.push(b);
+			}
+		}
+		return list.sort((a, b) => a.cx - b.cx || a.cz - b.cz || a.index - b.index);
+	}
+
+	/**
+	 * A scout spot: SCOUT_NEAREST..SCOUT_FARTHEST from the NPC, out in the open (no buildings) if one is found.
+	 * Only uses the noise (no chunks), so it works anywhere, even far past what's loaded.
+	 * @param {number} pick 0..1, seeds the search
+	 * @returns {{ x: number, y: number, z: number, height: number }}
+	 */
+	scoutSpot(pick) {
+		const rng = createRandom(Math.floor(pick * 2 ** 31));
+		let spot = null;
+		for (let tries = 0; tries < 24; tries++) {
+			const angle = rng() * Math.PI * 2;
+			const distance = THREE.MathUtils.lerp(SCOUT_NEAREST, SCOUT_FARTHEST, rng());
+			const x = NPC_POSITION.x + Math.cos(angle) * distance;
+			const z = NPC_POSITION.z + Math.sin(angle) * distance;
+			spot = { x, y: this.terrainHeight(x, z), z, height: 0 };
+			if (this.cityDensity(x, z) === 0) break; // open land: good. Otherwise keep the last try if none are
+		}
+		return spot;
+	}
+
+	/** Roof run / scout: standing where the marker is counts, and the marker moves on (or back to the NPC). */
+	checkMarkerReached() {
+		const task = this.state.task;
+		if (!task || isTaskDone(task)) return;
+		const target = markerTargetOf(task);
+		const feet = this.camera.position.y - EYE_HEIGHT;
+		let reached = false;
+		if (task.type === 'rooftop') {
+			const b = this.buildingAt(target);
+			reached = !!b && this.grounded
+				&& feet >= b.model.position.y + b.height - ON_ROOF_SLACK
+				&& Math.abs(this.camera.position.x - b.x) <= b.width / 2 + ON_ROOF_SLACK
+				&& Math.abs(this.camera.position.z - b.z) <= b.depth / 2 + ON_ROOF_SLACK;
+		}
+		if (task.type === 'scout') {
+			reached = Math.hypot(this.camera.position.x - target.x, this.camera.position.z - target.z) <= SCOUT_REACH;
+		}
+		if (reached) {
+			taskMarkerReached(this.state);
+			this.showTask();
+		}
+	}
+
+	/**
+	 * The loaded building a target points at.
+	 * @param {{ cx: number, cz: number, index: number }} target
+	 * @returns {object|null} its record, or null if its chunk isn't loaded right now
+	 */
+	buildingAt(target) {
+		return this.chunks.get(chunkKey(target.cx, target.cz))?.buildings[target.index] ?? null;
+	}
+
+	/**
+	 * Point the beam, the orange tint and the HUD label at what the task needs: the marked building, or the NPC
+	 * once the task is done. Called every frame.
+	 */
+	updateMarker() {
+		const task = this.state.task;
+		const npcSpot = { x: NPC_POSITION.x, y: NPC_POSITION.y, z: NPC_POSITION.z, height: NPC_HEIGHT };
+		const spot = !task ? null : isTaskDone(task) ? npcSpot : markerTargetOf(task); // plain { x, y, z, height }
+
+		// Tints: orange on the target, blue on a clean job's neighbors, for whichever of them are loaded. Worked out
+		// every frame, so a chunk that comes back gets its tints again.
+		const tints = new Map(); // model -> 'target' | 'protect'
+		const tintIf = (target, tint) => {
+			const building = target?.cx !== undefined ? this.buildingAt(target) : null; // scout spots aren't buildings
+			if (building) tints.set(building.model, tint);
+		};
+		if (task && !isTaskDone(task)) {
+			for (const neighbor of task.neighbors ?? []) tintIf(neighbor, 'protect');
+			tintIf(spot, 'target');
+		}
+		for (const [model, tint] of this.tinted) if (tints.get(model) !== tint) setBuildingTint(model, null); // fine even if unloaded
+		for (const [model, tint] of tints) if (this.tinted.get(model) !== tint) setBuildingTint(model, tint);
+		this.tinted = tints;
+
+		this.beam.visible = !!spot;
+		if (!spot) {
+			this.hud.setMarker(null);
+			return;
+		}
+		this.beam.position.set(spot.x, spot.y, spot.z);
+
+		// Where the label goes on screen: project the point above the target into -1..1 screen coords.
+		const point = new THREE.Vector3(spot.x, spot.y + spot.height + MARKER_ABOVE, spot.z);
+		const distance = Math.round(point.distanceTo(this.camera.position));
+		point.project(this.camera);
+		let { x, y } = point;
+		const behind = point.z > 1; // behind you, projecting flips it to the opposite side of the screen
+		if (behind) { x = -x; y = -y; }
+		const onScreen = !behind && Math.abs(x) <= MARKER_EDGE && Math.abs(y) <= MARKER_EDGE;
+		if (behind) {
+			// Bottom corner on the side to turn toward ("turn around this way"), instead of the top looking like "go ahead".
+			x = x < 0 ? -MARKER_EDGE : MARKER_EDGE;
+			y = -MARKER_EDGE;
+		} else if (!onScreen) {
+			// In front but off to the side: push it out along the same direction until it touches the edge zone.
+			const far = Math.max(Math.abs(x), Math.abs(y));
+			x *= MARKER_EDGE / far;
+			y *= MARKER_EDGE / far;
+		}
+		this.hud.setMarker({
+			x: (x + 1) / 2 * window.innerWidth,
+			y: (1 - y) / 2 * window.innerHeight, // screen y goes down, Three.js y goes up
+			text: `${distance} m`,
+			angle: onScreen ? Math.PI : Math.atan2(x, y), // on screen: point down at it. Off: point toward it from the middle
+		});
+	}
+
+	/**
+	 * Put the current task's goal on the HUD (or clear it if there's no task).
+	 * @param {string|null} [failed] if the task just failed, why (from tasks.js): shows that instead
+	 */
+	showTask(failed = null) {
+		if (failed) this.hud.setObjective(failedText(failed));
+		else this.hud.setObjective(this.state.task ? objectiveText(this.state.task) : null);
 	}
 
 	/** Tear down the world and free GPU memory. Called when leaving the planet. */
@@ -855,6 +1071,7 @@ export class SurfaceWorld {
 		// Leaving with a task not handed in fails it (even a finished one: hand it in first).
 		failTask(this.state, this.planet.seed);
 		this.hud.setObjective(null);
+		this.hud.setMarker(null);
 
 		// Three.js doesn't free GPU memory on its own; every geometry and material must be disposed.
 		this.scene.traverse((obj) => {

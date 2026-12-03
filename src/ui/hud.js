@@ -29,6 +29,9 @@ const STYLE = `
 .hud-dialog-button { min-width: 120px; padding: 10px 18px; border-radius: 8px; border: 2px solid #3399ff; cursor: pointer;
 	background: rgba(51, 153, 255, 0.15); color: #fff; font: inherit; font-size: 16px; font-weight: 600; }
 .hud-dialog-button:hover { background: rgba(51, 153, 255, 0.35); }
+.hud-marker { position: absolute; transform: translate(-50%, -50%); display: flex; flex-direction: column; align-items: center;
+	color: #ffcc33; font-size: 14px; font-weight: 700; text-shadow: 0 0 3px #000, 0 0 3px #000; } /* same yellow as the beam */
+.hud-marker-arrow { font-size: 18px; line-height: 1; }
 .hud [hidden] { display: none !important; } /* otherwise display: flex above would override the hidden attribute */
 `;
 
@@ -45,6 +48,7 @@ export class Hud {
 				<span class="hud-ram"></span>
 			</div>
 			<div class="hud-crosshair"></div>
+			<div class="hud-marker" hidden><span class="hud-marker-text"></span><span class="hud-marker-arrow">▲</span></div>
 			<div class="hud-objective" hidden></div>
 			<div class="hud-prompt" hidden></div>
 			<div class="hud-dialog-backdrop" hidden>
@@ -65,6 +69,9 @@ export class Hud {
 		this.dialogTextEl = this.root.querySelector('.hud-dialog-text');
 		this.dialogDetailEl = this.root.querySelector('.hud-dialog-detail');
 		this.dialogButtonsEl = this.root.querySelector('.hud-dialog-buttons');
+		this.markerEl = this.root.querySelector('.hud-marker');
+		this.markerTextEl = this.root.querySelector('.hud-marker-text');
+		this.markerArrowEl = this.root.querySelector('.hud-marker-arrow');
 
 		this.promptText = null;
 		this.objectiveText = null;
@@ -115,6 +122,20 @@ export class Hud {
 		this.promptText = text;
 		this.promptEl.hidden = !text;
 		if (text) this.promptEl.textContent = text;
+	}
+
+	/**
+	 * The task marker's label: distance, plus an arrow pointing at it. Called every frame.
+	 * @param {{ x: number, y: number, text: string, angle: number }|null} marker x, y in pixels from the top left;
+	 *   angle = which way the arrow points, radians clockwise from straight up. null hides it
+	 */
+	setMarker(marker) {
+		this.markerEl.hidden = !marker;
+		if (!marker) return;
+		this.markerEl.style.left = `${marker.x}px`;
+		this.markerEl.style.top = `${marker.y}px`;
+		if (this.markerTextEl.textContent !== marker.text) this.markerTextEl.textContent = marker.text;
+		this.markerArrowEl.style.transform = `rotate(${marker.angle}rad)`;
 	}
 
 	get isDialogOpen() {

@@ -185,9 +185,34 @@ export function createTower(width, depth, height, color, styleRng) {
  * @param {boolean} on true to highlight, false to go back to normal
  */
 export function setBuildingHighlight(building, on) {
+	building.userData.highlighted = on;
+	applyGlow(building);
+}
+
+const HIGHLIGHT_GLOW = new THREE.Color(0x444444); // grey glow brightens any color
+const TINTS = {
+	target: new THREE.Color(0x663300),  // orange: a task wants this one
+	protect: new THREE.Color(0x002266), // blue: a task wants this one left standing
+};
+
+/**
+ * Tint a building for a task (or stop).
+ * @param {THREE.Group} building from createCottage() or createTower()
+ * @param {'target'|'protect'|null} tint
+ */
+export function setBuildingTint(building, tint) {
+	building.userData.tint = tint;
+	applyGlow(building);
+}
+
+/** Both glows add up, so a tinted building you're aiming at keeps its color, just brighter. */
+function applyGlow(building) {
+	const glow = new THREE.Color(0x000000); // black = no glow
+	if (building.userData.highlighted) glow.add(HIGHLIGHT_GLOW);
+	if (building.userData.tint) glow.add(TINTS[building.userData.tint]);
 	building.traverse((obj) => {
 		if (!obj.isMesh) return;
-		for (const material of materialsOf(obj)) material.emissive.setHex(on ? 0x444444 : 0x000000); // grey glow brightens any color; black = none
+		for (const material of materialsOf(obj)) material.emissive.copy(glow);
 	});
 }
 

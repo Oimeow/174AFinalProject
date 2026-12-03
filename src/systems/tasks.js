@@ -3,6 +3,7 @@
 
 import { saveState } from '../state.js';
 import { chunkSeed, createRandom } from './random.js';
+import { CLEAN_JOB_LIMIT } from '../constants.js';
 
 export const TASKS_PER_PLANET = 3; // after this many, the NPC has nothing left for you
 
@@ -29,6 +30,13 @@ const DEMOLITION_KINDS = [
 /**
  * Every kind of task. Each one makes a new task (from the planet's seeded random) and has the NPC's lines for it.
  * Each line list has a few versions; the task's saved `line` (0..1) picks one, so the reminder matches the offer's mood.
+ *
+ * `needs` = what the world has to fill in before the offer is shown (see SurfaceWorld.fillTargets):
+ *   'building'  -> task.target, one building near the NPC
+ *   'neighbors' -> task.target plus task.neighbors, the buildings right next to it
+ *   'roofs'     -> task.targets, a few buildings in a row (task.goal = how many it found)
+ *   'spot'      -> task.target, a point out in the open (no building)
+ * A target is plain numbers: { x, y, z, height } plus { cx, cz, index, kind } when it's a building.
  */
 const TASK_TYPES = {
 	// Knock down N buildings (or only towers / only houses).
@@ -67,9 +75,82 @@ const TASK_TYPES = {
 		],
 		objective: (t) => `Knock down buildings: ${t.progress}/${t.goal}  ·  Bombs left: ${bombsLeft(t)}`,
 	},
+
+	// Knock down one building the NPC picked. It gets a marker (beam + orange tint).
+	hitJob: {
+		needs: 'building',
+		create(rng) {
+			return { type: 'hitJob', goal: 1, reward: 2, progress: 0, pick: rng() }; // pick: which nearby building, 0..1
+		},
+		offers: [
+			(t) => `"There's a ${targetWord(t)} out there that has to go. I'll mark it for you."`,
+			(t) => `"Someone owes me money, and their ${targetWord(t)} is about to pay for it. I'll mark it."`,
+			(t) => `"That ${targetWord(t)} is an eyesore. I'll light it up for you, you knock it down."`,
+		],
+		reminders: [
+			(t) => `"Follow the light. That ${targetWord(t)} isn't going to knock itself down."`,
+			() => `"It's still standing. Look for the beam."`,
+		],
+		objective: (t) => `Knock down the marked ${targetWord(t)}`,
+	},
+
+	// Hit job, but the buildings right next to it (tinted blue) have to stay mostly standing.
+	cleanJob: {
+		needs: 'neighbors',
+		create(rng) {
+			return { type: 'cleanJob', goal: 1, reward: 3, progress: 0, pick: rng() };
+		},
+		offers: [
+			(t) => `"That ${targetWord(t)} has to go, but the neighbors are friends of mine. Don't wreck the ones next to it."`,
+			(t) => `"Careful work, this one. The marked ${targetWord(t)} goes, the buildings around it stay standing."`,
+			(t) => `"Precision job. Take down the ${targetWord(t)} I mark, and keep your bombs off its neighbors."`,
+		],
+		reminders: [
+			(t) => `"The ${targetWord(t)} with the light on it. Go easy on the blue ones."`,
+			() => `"Remember: the neighbors stay standing."`,
+		],
+		objective: (t) => `Knock down the marked ${targetWord(t)}, leave the blue ones standing`,
+	},
+
+	// Stand on a few marked roofs, one after the other (the grapple helps). progress = how many roofs so far.
+	rooftop: {
+		needs: 'roofs',
+		create(rng) {
+			return { type: 'rooftop', goal: 3, reward: 2, progress: 0, pick: rng() }; // goal drops if fewer roofs are around
+		},
+		offers: [
+			(t) => `"Let's see what that grapple can do. Get up on the ${nameFor(null, t.goal)} I mark, one after the other."`,
+			(t) => `"I'm looking for a spot for a new antenna. Go stand on each of the ${t.goal} roofs I mark."`,
+			(t) => `"Roof run! ${t.goal} rooftops, in order. I'll mark the next one each time."`,
+		],
+		reminders: [
+			(t) => `"${t.goal - t.progress} roofs to go. Follow the light."`,
+			() => `"Up you go. Grapple onto the marked roof."`,
+		],
+		objective: (t) => `Get on the marked roof: ${t.progress}/${t.goal}`,
+	},
+
+	// Walk out to a spot in the open, away from town.
+	scout: {
+		needs: 'spot',
+		create(rng) {
+			return { type: 'scout', goal: 1, reward: 1, progress: 0, pick: rng() };
+		},
+		offers: [
+			() => `"My drone went down somewhere out in the hills. I'll mark where it last pinged. Go find it."`,
+			() => `"Something crashed out past town last night. Go take a look, I'll mark the spot."`,
+			() => `"I need someone to check on the hills. Walk out to the marker for me."`,
+		],
+		reminders: [
+			() => `"It's out in the hills. Just follow the light."`,
+			() => `"Still haven't been out there? Follow the beam."`,
+		],
+		objective: () => 'Reach the marker',
+	},
 };
 
 const bombsLeft = (task) => task.budget - task.bombsUsed;
+const targetWord = (task) => wordsFor(task.target?.kind)[0];
 
 /** A planet's record (makes one the first time). failed = why the last task there failed, or null. */
 function progressOf(state, planetSeed) {
@@ -78,23 +159,36 @@ function progressOf(state, planetSeed) {
 }
 
 /**
- * What the NPC offers right now.
+ * What the NPC offers right now. For tasks with `needs`, the world fills in the targets after this (fillTargets).
  * @param {object} state
  * @param {number} planetSeed
+ * @param {boolean} [hasBuildings] false if there's no building near the NPC to mark: no building tasks then
  * @returns {object|null} a new task, or null if you're already on one or the planet has none left
  */
-export function offerFor(state, planetSeed) {
+export function offerFor(state, planetSeed, hasBuildings = true) {
 	if (state.task) return null; // one at a time
 	const { done } = progressOf(state, planetSeed);
 	if (done >= TASKS_PER_PLANET) return null;
 
 	// The planet's nth task always comes out the same (same idea as chunk seeds), so a failed task comes back the same.
 	const rng = createRandom(chunkSeed(planetSeed, done, 0));
-	const type = pick(Object.keys(TASK_TYPES), rng());
+	const needsBuilding = (type) => ['building', 'neighbors', 'roofs'].includes(TASK_TYPES[type].needs);
+	const types = Object.keys(TASK_TYPES).filter((type) => hasBuildings || !needsBuilding(type));
+	const type = pick(types, rng());
 	const task = TASK_TYPES[type].create(rng);
 	task.line = rng(); // which version of the NPC's lines this task uses
 	return task;
 }
+
+/** @returns {string|undefined} what the world has to fill in for this task ('building', 'neighbors', 'roofs', 'spot') */
+export const needsOf = (task) => TASK_TYPES[task.type].needs;
+
+/** @returns {boolean} the building record is the one the target points at (same chunk, same spot in its list) */
+export const isTarget = (target, building) =>
+	!!target && building?.cx === target.cx && building.cz === target.cz && building.index === target.index;
+
+/** @returns {object|null} where the marker goes right now: the roof you're on your way to, or the one target */
+export const markerTargetOf = (task) => (task.targets ? task.targets[task.progress] : task.target) ?? null;
 
 /** Start a task (the player pressed Accept). */
 export function acceptTask(state, task, planetSeed) {
@@ -104,32 +198,59 @@ export function acceptTask(state, task, planetSeed) {
 }
 
 /**
- * A building just got knocked down (isDestroyed for the first time). Counts toward demolition and bomb budget.
+ * A building just got knocked down (isDestroyed for the first time). Counts toward demolition, bomb budget, hit job,
+ * clean job. Knocking down a roof you still had to get on fails a roof run.
  * @param {object} state
- * @param {object} building its record, for .kind ('tower' or 'cottage')
+ * @param {object} building its record, for .kind ('tower' or 'cottage') and which one it is (.cx, .cz, .index)
+ * @param {number} planetSeed
+ * @returns {string|null} why the task failed because of this, or null
  */
-export function taskBuildingDestroyed(state, building) {
+export function taskBuildingDestroyed(state, building, planetSeed) {
 	const task = state.task;
-	if (!task || !(task.type === 'demolition' || task.type === 'bombBudget') || isTaskDone(task)) return;
-	if (task.kind && building?.kind !== task.kind) return; // "towers only" doesn't count houses
+	if (!task || isTaskDone(task)) return null;
+	if (task.type === 'rooftop') {
+		const stillNeeded = task.targets.slice(task.progress).some((roof) => isTarget(roof, building));
+		return stillNeeded ? failTask(state, planetSeed, 'wrecked') : null;
+	}
+	if (!['demolition', 'bombBudget', 'hitJob', 'cleanJob'].includes(task.type)) return null;
+	if (task.kind && building?.kind !== task.kind) return null; // "towers only" doesn't count houses
+	if (task.target && !isTarget(task.target, building)) return null; // hit/clean job: only the marked one
 	task.progress++;
 	saveState(state);
+	return null;
+}
+
+/**
+ * A building just took a hit. Breaking too much of one of a clean job's neighbors fails it.
+ * @param {number} damage the building's damage after the hit, 0..1 (see damage.js)
+ * @returns {string|null} why the task failed because of this, or null
+ */
+export function taskBuildingDamaged(state, building, damage, planetSeed) {
+	const task = state.task;
+	if (task?.type !== 'cleanJob' || isTaskDone(task)) return null;
+	const isNeighbor = task.neighbors.some((neighbor) => isTarget(neighbor, building));
+	return isNeighbor && damage >= CLEAN_JOB_LIMIT ? failTask(state, planetSeed, 'messy') : null;
 }
 
 /**
  * A bomb was just thrown. A bomb budget task counts it, and one past the budget fails the task.
- * @returns {boolean} true if this throw failed the task
+ * @returns {string|null} why the task failed because of this, or null
  */
 export function taskBombThrown(state, planetSeed) {
 	const task = state.task;
-	if (task?.type !== 'bombBudget' || isTaskDone(task)) return false;
+	if (task?.type !== 'bombBudget' || isTaskDone(task)) return null;
 	task.bombsUsed++;
-	if (task.bombsUsed > task.budget) {
-		failTask(state, planetSeed, 'budget');
-		return true;
-	}
+	if (task.bombsUsed > task.budget) return failTask(state, planetSeed, 'budget');
 	saveState(state);
-	return false;
+	return null;
+}
+
+/** The player got to the marker (stood on the roof, reached the spot): on to the next one, or done. */
+export function taskMarkerReached(state) {
+	const task = state.task;
+	if (!task || !['rooftop', 'scout'].includes(task.type) || isTaskDone(task)) return;
+	task.progress++;
+	saveState(state);
 }
 
 /** @returns {boolean} progress reached the goal: go back to the NPC */
@@ -152,13 +273,15 @@ export function claimReward(state, planetSeed) {
 
 /**
  * The task is gone, no reward. The NPC offers it again (same task) next time you talk.
- * @param {string} reason 'left' = left the planet before handing it in, 'budget' = threw too many bombs
+ * @param {string} reason a key of FAIL_LINES: 'left' = left the planet before handing it in, and so on
+ * @returns {string|null} the reason, or null if there was no task to fail
  */
 export function failTask(state, planetSeed, reason = 'left') {
-	if (!state.task) return;
+	if (!state.task) return null;
 	state.task = null;
 	progressOf(state, planetSeed).failed = reason;
 	saveState(state);
+	return reason;
 }
 
 /** @returns {number} total GB of RAM collected */
@@ -168,10 +291,12 @@ export function ramOf(state) {
 
 // ---- What the NPC says, and the HUD line ----
 
-// Said before the offer when the last try failed, by why it failed.
-const RETRY_LINES = {
-	left: `"You ran off last time. Want to try again?"`,
-	budget: `"Those bombs aren't free, you know. Want to try again?"`,
+// Why a task failed: what the HUD says right away, and what the NPC says before offering it again.
+const FAIL_LINES = {
+	left: { hud: null, npc: `"You ran off last time. Want to try again?"` }, // you're on another page by then, no HUD line
+	budget: { hud: 'Out of bombs', npc: `"Those bombs aren't free, you know. Want to try again?"` },
+	messy: { hud: 'You wrecked a neighbor', npc: `"The neighbors are not happy with me. Want to try again?"` },
+	wrecked: { hud: 'You knocked down a roof you needed', npc: `"You were supposed to climb it, not blow it up. Try again?"` },
 };
 
 const DONE_LINES = [
@@ -187,7 +312,7 @@ const NO_TASK_LINES = [
 
 export function offerText(task, state, planetSeed) {
 	const text = pick(TASK_TYPES[task.type].offers, task.line ?? 0)(task);
-	const retry = RETRY_LINES[progressOf(state, planetSeed).failed];
+	const retry = FAIL_LINES[progressOf(state, planetSeed).failed]?.npc;
 	return retry ? `${retry} ${text}` : text;
 }
 
@@ -200,5 +325,5 @@ export function objectiveText(task) {
 	return isTaskDone(task) ? 'Task complete, return to the NPC' : TASK_TYPES[task.type].objective(task);
 }
 
-/** @returns {string} the HUD line right after a bomb budget task fails */
-export const budgetFailedText = () => 'Out of bombs: task failed. Talk to the NPC to try again';
+/** @returns {string} the HUD line right after a task fails, e.g. "Out of bombs: task failed. ..." */
+export const failedText = (reason) => `${FAIL_LINES[reason].hud}: task failed. Talk to the NPC to try again`;
