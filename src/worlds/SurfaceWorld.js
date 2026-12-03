@@ -20,12 +20,13 @@ import { loadState } from '../state.js';
 import {
 	offerFor, acceptTask, taskBuildingDestroyed, taskBuildingDamaged, taskBombThrown, taskMarkerReached, isTaskDone,
 	claimReward, failTask, ramOf, offerText, reminderText, doneText, noTasksText, objectiveText, failedText,
-	needsOf, markerTargetOf,
+	needsOf, markerTargetOf, townsWanted, setTaskTowns,
 } from '../systems/tasks.js';
 import { createNpc, TALK_RADIUS } from '../models/npc.js';
 import { createCottage, createTower, disposeBuilding, getSolids, setBuildingHighlight, setBuildingTint, showShards, createRubble } from '../models/building.js';
 import { createBeam } from '../models/marker.js';
-import { addRuin, isRuined } from '../systems/ruins.js';
+import { addRuin, isRuined, ruinsIn } from '../systems/ruins.js';
+import { TownMap } from '../systems/towns.js';
 
 const Y_AXIS = new THREE.Vector3(0, 1, 0);
 const MAX_PITCH = Math.PI / 2 - 0.01; // slightly less than straight up/down so the view can't flip over
@@ -63,6 +64,7 @@ const ON_ROOF_SLACK = 0.5;  // roof run: feet this close below the top of the wa
 const SCOUT_NEAREST = 120;  // scout: the spot is this far from the NPC...
 const SCOUT_FARTHEST = 220; // ...up to this far
 const SCOUT_REACH = 4;      // scout: get this close (on the ground) to count
+const TOWN_TASK_RADIUS = 400; // town tasks: towns with any chunk this close to the NPC
 
 /** Map key for a chunk, e.g. chunkKey(3, -2) -> "3,-2". */
 const chunkKey = (cx, cz) => `${cx},${cz}`;
@@ -175,6 +177,15 @@ export class SurfaceWorld {
 		// .random() we hand it, so seeding that with the planet seed gives every planet its own city map.
 		this.cityNoise = new SimplexNoise({ random: createRandom(planet.seed) });
 		this.hillNoise = new SimplexNoise({ random: createRandom(planet.seed + 1) }); // its own, so hills don't follow cities
+		// Which towns are where (from the same noise), and the one you're in. See towns.js.
+		this.towns = new TownMap({
+			seed: planet.seed,
+			noiseAt: (cx, cz) => this.chunkNoise(cx, cz),
+			hasBuildings: (cx, cz) => this.chunkBuildingCount(cx, cz) > 0,
+			countBuildings: (cx, cz) => this.chunkLayout(cx, cz).length,
+		});
+		this.currentTown = null;
+
 		this.npc = createNpc();
 		this.npc.position.copy(NPC_POSITION);
 		this.npc.rotation.y = Math.atan2(-NPC_POSITION.x, -NPC_POSITION.z); // turn to face the spawn point (origin)
@@ -220,6 +231,7 @@ export class SurfaceWorld {
 		const key = chunkKey(cx, cz);
 		if (key === this.currentChunk) return; // same chunk as last frame, nothing to do
 		this.currentChunk = key;
+		this.updateTown(cx, cz);
 
 		// Load the square of chunks around the player, remembering which ones should exist.
 		const wanted = new Set();
@@ -408,6 +420,25 @@ export class SurfaceWorld {
 			layout.push({ isTower, x, z, width, depth, height });
 		}
 		return layout;
+	}
+
+	/**
+	 * Walked into a different town (or out into the open)? Walking into one shows its name.
+	 * @param {number} cx the chunk you're in now
+	 * @param {number} cz
+	 */
+	updateTown(cx, cz) {
+		const town = this.towns.townAt(cx, cz);
+		if (town === this.currentTown) return;
+		this.currentTown = town;
+		if (!town) return; // out in the open: nothing to say
+		const ruined = ruinsIn(this.state, this.planet.seed, town);
+		this.hud.showToast(`Entering ${town.name}`, `${town.size}  ·  ${ruined}/${town.buildings} buildings knocked down`);
+	}
+
+	/** @returns {number} the raw city noise (-1..1) at a chunk's middle, for the town finder (see towns.js) */
+	chunkNoise(cx, cz) {
+		return this.cityNoise.noise((cx + 0.5) * CHUNK_SIZE / CITY_NOISE_SCALE, (cz + 0.5) * CHUNK_SIZE / CITY_NOISE_SCALE);
 	}
 
 	/** @returns {number} how many buildings a chunk tries to fit, from the city density at its center */
@@ -892,8 +923,9 @@ export class SurfaceWorld {
 
 		// Free: offer the planet's next task, if it has any left. Some need buildings near the NPC to mark.
 		const candidates = this.targetCandidates();
-		const offer = offerFor(state, seed, candidates.length > 0);
-		if (offer) this.fillTargets(offer, candidates);
+		const towns = this.taskTowns();
+		const offer = offerFor(state, seed, candidates.length > 0, towns.length >= 3);
+		if (offer) this.fillTargets(offer, candidates, towns);
 		if (!offer) {
 			this.hud.openDialog({ text: noTasksText(seed), onClose });
 			return;
@@ -930,10 +962,20 @@ export class SurfaceWorld {
 	 * lists, so the same task always gets the same buildings / spot.
 	 * @param {object} offer from offerFor()
 	 * @param {object[]} candidates from targetCandidates()
+	 * @param {object[]} towns from taskTowns()
 	 */
-	fillTargets(offer, candidates) {
+	fillTargets(offer, candidates, towns) {
 		const needs = needsOf(offer);
 		if (!needs) return;
+		if (needs === 'towns') {
+			// One town: any of them (by pick). A few: the closest ones, so the tour isn't all over the map.
+			const count = townsWanted(offer);
+			const picked = count === 1 ? [towns[Math.floor(offer.pick * towns.length)]] : towns.slice(0, count);
+			setTaskTowns(offer, picked.map((town) => ({
+				...town, chunks: [...town.chunks], y: this.terrainHeight(town.x, town.z), // Set -> list, so it saves
+			})));
+			return;
+		}
 		if (needs === 'spot') {
 			offer.target = this.scoutSpot(offer.pick);
 			return;
@@ -962,6 +1004,16 @@ export class SurfaceWorld {
 			offer.goal = roofs.length;
 			delete offer.target; // roof runs use the list (markerTargetOf picks the current one)
 		}
+	}
+
+	/**
+	 * Towns a town task can send you to: within TOWN_TASK_RADIUS of the NPC, not the one you landed in (go somewhere
+	 * new), nearest first. Only from the noise, so it's the same list every time.
+	 * @returns {object[]} towns from TownMap
+	 */
+	taskTowns() {
+		const home = this.towns.townAt(Math.floor(NPC_POSITION.x / CHUNK_SIZE), Math.floor(NPC_POSITION.z / CHUNK_SIZE));
+		return this.towns.townsNear(NPC_POSITION.x, NPC_POSITION.z, TOWN_TASK_RADIUS).filter((town) => town !== home);
 	}
 
 	/**
@@ -1086,7 +1138,7 @@ export class SurfaceWorld {
 		this.hud.setMarker({
 			x: (x + 1) / 2 * window.innerWidth,
 			y: (1 - y) / 2 * window.innerHeight, // screen y goes down, Three.js y goes up
-			text: `${distance} m`,
+			text: spot.label ? `${spot.label}  ${distance} m` : `${distance} m`, // town tasks name the town
 			angle: onScreen ? Math.PI : Math.atan2(x, y), // on screen: point down at it. Off: point toward it from the middle
 		});
 	}

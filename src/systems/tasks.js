@@ -36,6 +36,7 @@ const DEMOLITION_KINDS = [
  *   'neighbors' -> task.target plus task.neighbors, the buildings right next to it
  *   'roofs'     -> task.targets, a few buildings in a row (task.goal = how many it found)
  *   'spot'      -> task.target, a point out in the open (no building)
+ *   'towns'     -> task.towns, some nearby towns (see towns.js), each { id, name, x, y, z, chunks, buildings, goal, progress }
  * A target is plain numbers: { x, y, z, height } plus { cx, cz, index, kind } when it's a building.
  */
 const TASK_TYPES = {
@@ -147,7 +148,58 @@ const TASK_TYPES = {
 		],
 		objective: () => 'Reach the marker',
 	},
+
+	// Knock down a share of one nearby town (counted by buildings in its chunks).
+	townJob: {
+		needs: 'towns',
+		townCount: 1,
+		create(rng) {
+			// share: the world turns it into a goal once it knows how big the town is (see setTaskTowns)
+			return { type: 'townJob', share: 0.05 + rng() * 0.05, goal: 0, reward: 3, progress: 0, pick: rng() };
+		},
+		offers: [
+			(t) => `"The folks in ${townName(t)} have been getting on my nerves. Knock down ${t.goal} of their buildings, about ${percent(t)}% of the place."`,
+			(t) => `"${townName(t)} is getting torn down anyway. Give them a head start: ${t.goal} buildings."`,
+			(t) => `"I'll mark ${townName(t)} for you. Knock down ${t.goal} buildings there, that's about ${percent(t)}% of it."`,
+		],
+		reminders: [
+			(t) => `"${townName(t)} still has ${t.goal - t.progress} buildings with your name on them."`,
+			(t) => `"Follow the beam to ${townName(t)}."`,
+		],
+		objective: (t) => `Knock down buildings in ${townName(t)}: ${t.progress}/${t.goal}`,
+	},
+
+	// A few buildings in each of a few different towns.
+	townTour: {
+		needs: 'towns',
+		townCount: 3,
+		create(rng) {
+			return { type: 'townTour', perTown: 2, goal: 0, reward: 4, progress: 0, pick: rng() }; // goal = perTown * towns
+		},
+		offers: [
+			(t) => `"Let's spread the word. Knock down ${t.perTown} buildings in each of ${townList(t)}."`,
+			(t) => `"${t.towns.length} towns, ${t.perTown} buildings each: ${townList(t)}. Go make some noise."`,
+			(t) => `"Take a little tour for me: ${townList(t)}. ${t.perTown} buildings in every one."`,
+		],
+		reminders: [
+			(t) => `"Still ${t.towns.filter((town) => town.progress < town.goal).length} towns to go."`,
+			(t) => `"Next stop: ${nextTown(t)?.name}. Follow the beam."`,
+		],
+		objective: (t) => t.towns.map((town) => `${town.name} ${town.progress}/${town.goal}`).join('  ·  '),
+	},
 };
+
+const TOWN_JOB_LEAST = 3;
+const TOWN_JOB_MOST = 10;
+const TOWN_JOB_BIG = 7; // this many buildings or more pays 4 GB instead of 3
+const townName = (task) => task.towns?.[0]?.name ?? 'that town';
+const percent = (task) => Math.round((task.goal / task.towns[0].buildings) * 100); // of the actual goal (it may be capped)
+const nextTown = (task) => task.towns.find((town) => town.progress < town.goal);
+/** "Ashford, Elmdale and Oakton" */
+function townList(task) {
+	const names = task.towns.map((town) => town.name);
+	return names.length > 1 ? `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}` : names[0];
+}
 
 const bombsLeft = (task) => task.budget - task.bombsUsed;
 const targetWord = (task) => wordsFor(task.target?.kind)[0];
@@ -163,9 +215,10 @@ function progressOf(state, planetSeed) {
  * @param {object} state
  * @param {number} planetSeed
  * @param {boolean} [hasBuildings] false if there's no building near the NPC to mark: no building tasks then
+ * @param {boolean} [hasTowns] false if there aren't enough towns around for town tasks
  * @returns {object|null} a new task, or null if you're already on one or the planet has none left
  */
-export function offerFor(state, planetSeed, hasBuildings = true) {
+export function offerFor(state, planetSeed, hasBuildings = true, hasTowns = true) {
 	if (state.task) return null; // one at a time
 	const { done } = progressOf(state, planetSeed);
 	if (done >= TASKS_PER_PLANET) return null;
@@ -173,22 +226,48 @@ export function offerFor(state, planetSeed, hasBuildings = true) {
 	// The planet's nth task always comes out the same (same idea as chunk seeds), so a failed task comes back the same.
 	const rng = createRandom(chunkSeed(planetSeed, done, 0));
 	const needsBuilding = (type) => ['building', 'neighbors', 'roofs'].includes(TASK_TYPES[type].needs);
-	const types = Object.keys(TASK_TYPES).filter((type) => hasBuildings || !needsBuilding(type));
+	const types = Object.keys(TASK_TYPES)
+		.filter((type) => hasBuildings || !needsBuilding(type))
+		.filter((type) => hasTowns || TASK_TYPES[type].needs !== 'towns');
 	const type = pick(types, rng());
 	const task = TASK_TYPES[type].create(rng);
 	task.line = rng(); // which version of the NPC's lines this task uses
 	return task;
 }
 
-/** @returns {string|undefined} what the world has to fill in for this task ('building', 'neighbors', 'roofs', 'spot') */
+/** @returns {string|undefined} what the world has to fill in for this task ('building', 'neighbors', 'roofs', 'spot', 'towns') */
 export const needsOf = (task) => TASK_TYPES[task.type].needs;
+
+/** @returns {number} how many towns a town task wants (0 for other tasks) */
+export const townsWanted = (task) => TASK_TYPES[task.type].townCount ?? 0;
+
+/**
+ * Give a town task its towns (the world found them) and work out the goals.
+ * @param {object} task
+ * @param {{ id: string, name: string, x: number, y: number, z: number, chunks: string[], buildings: number }[]} towns
+ */
+export function setTaskTowns(task, towns) {
+	// A town job's share of the town, kept to 3..10 buildings (a big city's 10% would be a lot of bombs)
+	const goalFor = (buildings) => (task.type === 'townJob'
+		? Math.min(TOWN_JOB_MOST, Math.max(TOWN_JOB_LEAST, Math.round(buildings * task.share)))
+		: task.perTown);
+	task.towns = towns.map(({ id, name, x, y, z, chunks, buildings }) => ({ id, name, x, y, z, chunks, buildings, goal: goalFor(buildings), progress: 0 }));
+	task.goal = task.towns.reduce((sum, town) => sum + town.goal, 0);
+	if (task.type === 'townJob') task.reward = task.goal >= TOWN_JOB_BIG ? 4 : 3;
+}
 
 /** @returns {boolean} the building record is the one the target points at (same chunk, same spot in its list) */
 export const isTarget = (target, building) =>
 	!!target && building?.cx === target.cx && building.cz === target.cz && building.index === target.index;
 
 /** @returns {object|null} where the marker goes right now: the roof you're on your way to, or the one target */
-export const markerTargetOf = (task) => (task.targets ? task.targets[task.progress] : task.target) ?? null;
+export function markerTargetOf(task) {
+	if (task.towns) { // town tasks: the downtown of the next town that still needs work
+		const town = nextTown(task);
+		return town ? { x: town.x, y: town.y, z: town.z, height: 0, label: town.name } : null;
+	}
+	return (task.targets ? task.targets[task.progress] : task.target) ?? null;
+}
 
 /** Start a task (the player pressed Accept). */
 export function acceptTask(state, task, planetSeed) {
@@ -211,6 +290,14 @@ export function taskBuildingDestroyed(state, building, planetSeed) {
 	if (task.type === 'rooftop') {
 		const stillNeeded = task.targets.slice(task.progress).some((roof) => isTarget(roof, building));
 		return stillNeeded ? failTask(state, planetSeed, 'wrecked') : null;
+	}
+	if (task.towns) { // town tasks: counts if it's in one of the towns (and that town still needs some)
+		const town = task.towns.find((t) => t.chunks.includes(`${building.cx},${building.cz}`));
+		if (!town || town.progress >= town.goal) return null;
+		town.progress++;
+		task.progress++;
+		saveState(state);
+		return null;
 	}
 	if (!['demolition', 'bombBudget', 'hitJob', 'cleanJob'].includes(task.type)) return null;
 	if (task.kind && building?.kind !== task.kind) return null; // "towers only" doesn't count houses

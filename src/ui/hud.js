@@ -32,6 +32,11 @@ const STYLE = `
 .hud-marker { position: absolute; transform: translate(-50%, -50%); display: flex; flex-direction: column; align-items: center;
 	color: #ffcc33; font-size: 14px; font-weight: 700; text-shadow: 0 0 3px #000, 0 0 3px #000; } /* same yellow as the beam */
 .hud-marker-arrow { font-size: 18px; line-height: 1; }
+.hud-toast { position: absolute; left: 50%; top: 22%; transform: translateX(-50%); text-align: center;
+	text-shadow: 0 0 6px rgba(0, 0, 0, 0.8); opacity: 0; transition: opacity 0.6s; }
+.hud-toast.shown { opacity: 1; }
+.hud-toast-title { font-size: 30px; font-weight: 700; letter-spacing: 0.04em; }
+.hud-toast-detail { margin-top: 4px; font-size: 16px; font-weight: 600; opacity: 0.85; }
 .hud [hidden] { display: none !important; } /* otherwise display: flex above would override the hidden attribute */
 `;
 
@@ -50,6 +55,7 @@ export class Hud {
 			<div class="hud-crosshair"></div>
 			<div class="hud-marker" hidden><span class="hud-marker-text"></span><span class="hud-marker-arrow">▲</span></div>
 			<div class="hud-objective" hidden></div>
+			<div class="hud-toast"><div class="hud-toast-title"></div><div class="hud-toast-detail"></div></div>
 			<div class="hud-prompt" hidden></div>
 			<div class="hud-dialog-backdrop" hidden>
 				<div class="hud-dialog">
@@ -69,6 +75,8 @@ export class Hud {
 		this.dialogTextEl = this.root.querySelector('.hud-dialog-text');
 		this.dialogDetailEl = this.root.querySelector('.hud-dialog-detail');
 		this.dialogButtonsEl = this.root.querySelector('.hud-dialog-buttons');
+		this.toastEl = this.root.querySelector('.hud-toast');
+		this.toastTimer = null;
 		this.markerEl = this.root.querySelector('.hud-marker');
 		this.markerTextEl = this.root.querySelector('.hud-marker-text');
 		this.markerArrowEl = this.root.querySelector('.hud-marker-arrow');
@@ -136,6 +144,20 @@ export class Hud {
 		this.markerEl.style.top = `${marker.y}px`;
 		if (this.markerTextEl.textContent !== marker.text) this.markerTextEl.textContent = marker.text;
 		this.markerArrowEl.style.transform = `rotate(${marker.angle}rad)`;
+	}
+
+	/**
+	 * Big text in the upper middle that fades in, stays a few seconds, and fades out. Like "Entering Ashford".
+	 * @param {string} title
+	 * @param {string} [detail] a smaller line under it
+	 * @param {number} [seconds] how long it stays before fading out
+	 */
+	showToast(title, detail = '', seconds = 3) {
+		this.toastEl.querySelector('.hud-toast-title').textContent = title;
+		this.toastEl.querySelector('.hud-toast-detail').textContent = detail;
+		this.toastEl.classList.add('shown'); // the CSS transition fades it in
+		clearTimeout(this.toastTimer); // a new toast restarts the clock
+		this.toastTimer = setTimeout(() => this.toastEl.classList.remove('shown'), seconds * 1000);
 	}
 
 	get isDialogOpen() {
