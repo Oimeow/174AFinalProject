@@ -8,13 +8,19 @@ import {
 	CITY_NOISE_SCALE, CITY_EMPTY_BELOW, CITY_FULL_ABOVE, HILL_HEIGHT, HILL_SCALE, HILLS_FULL_BELOW, HILLS_GONE_ABOVE, TERRAIN_CELLS,
 	MAX_BUILDINGS_PER_CHUNK, BUILDING_GAP, TOWER_CHANCE, COTTAGE, TOWER,
 	TARGET_RANGE, MIN_REACH, MAX_REACH, WEAK_SHARD_VOLUME, STRONG_SHARD_VOLUME, MIN_SHARDS, MAX_SHARDS, CLICK_STRENGTH, MAX_BLAST_SPEED,
-	THROW_SPEED, BOMB_RADIUS, BOMB_STRENGTH,
+	THROW_SPEED, BOMB_RADIUS, BOMB_STRENGTH, PC_RAM_GOAL,
 } from '../constants.js';
 import { breakShards, pickShardSeeds, pickShellSeeds, piecesInReach, volumeInReach } from '../systems/fracture.js';
 import { SimplexNoise } from 'three/examples/jsm/math/SimplexNoise.js';
 import { createRandom, chunkSeed } from '../systems/random.js';
 import { ShardPhysics } from '../systems/surfacePhysics.js';
 import { dropFloating } from '../systems/support.js';
+import { isDestroyed, updateDamage, volumeOfPieces } from '../systems/damage.js';
+import { loadState } from '../state.js';
+import {
+	offerFor, acceptTask, taskBuildingDestroyed, isTaskDone, claimReward, failTask, ramOf,
+	offerText, reminderText, doneText, noTasksText, objectiveText,
+} from '../systems/tasks.js';
 import { createNpc, TALK_RADIUS } from '../models/npc.js';
 import { createCottage, createTower, disposeBuilding, getSolids, setBuildingHighlight, showShards } from '../models/building.js';
 
@@ -35,6 +41,10 @@ const GRAPPLE_COLOR = 0x39ff18;                       // neon green
 const GRAPPLE_THICKNESS = 0.03;                       // rope radius (units)
 const GRAPPLE_HAND = new THREE.Vector3(0.2, -0.25, -0.3); // where the rope leaves you, in camera space: a bit right, down, ahead
 const GRAPPLE_STUCK = 0.3; // got less than this share of a pull step done (something's in the way): let go
+// Climbing onto the roof at the end of a pull (roofs stick out past the walls, so you'd bonk your head otherwise)
+const MANTLE_BELOW_TOP = 1;  // hooked this close below the top of the walls (or anywhere above) -> climb on
+const MANTLE_CLOSE = 3;      // ...and only if you're this close to the hook (not blocked halfway there)
+const MANTLE_INWARD = 1;     // you land this far in from the hook, toward the building's middle
 const NPC_POSITION = new THREE.Vector3(5, 0, -5); // in front of spawn, off to the right
 const GRID_SPACING = 2; // visual only distance between the ground grid lines
 const SPAWN_FLAT_RADIUS = 15; // ground is flat this close to spawn (the NPC stands here), hills fade in by 2.5x this
@@ -59,7 +69,7 @@ const DEFAULT_PARAMS = {
 		0x72879c, // blue steel
 		0xb3b8bc, // aluminum
 	],
-	gravity: 5, // units/s^2 (Earth is 9.8, lower is floatier: higher jumps, slower falling shards)
+	gravity: 7, // units/s^2 (Earth is 9.8, lower is floatier: higher jumps, slower falling shards)
 	seed: 1, // same seed -> same building layout
 	name: 'PLANET', // shown in the HUD
 };
@@ -110,6 +120,11 @@ export class SurfaceWorld {
 		this.physics = new ShardPhysics(planet.gravity);
 		this.hud.setPlanet(planet.name);
 		this.hud.setSeed(planet.seed);
+
+		// The saved game (RAM, current task). Loaded fresh on every landing, since the space page may have changed it.
+		this.state = loadState();
+		this.hud.setRam(ramOf(this.state));
+		this.showTask();
 
 		this.scene.background = new THREE.Color(planet.skyColor);
 		// Fully fogged by the edge of the loaded area, so chunks popping in/out out there are never seen.
@@ -452,8 +467,11 @@ export class SurfaceWorld {
 		if (grounded && this.upSpeed < 0) this.upSpeed = 0;                  // standing on something: stop falling
 		if (this.upSpeed > 0 && moved.y < move.y - 0.001) this.upSpeed = 0; // bumped your head going up: start falling
 		if (grounded) this.fling.set(0, 0, 0); // landing stops the flying, no sliding
-		// Pulled into a wall: let go, no fling. (moved is Rapier's plain {x, y, z}, not a THREE vector, so no .length())
-		if (zipping && Math.hypot(moved.x, moved.y, moved.z) < move.length() * GRAPPLE_STUCK) this.releaseGrapple(false);
+		// Pulled into something (often the roof sticking out over your head): climb on if you're at the top, otherwise
+		// let go, no fling. (moved is Rapier's plain {x, y, z}, not a THREE vector, so no .length())
+		if (zipping && Math.hypot(moved.x, moved.y, moved.z) < move.length() * GRAPPLE_STUCK && !this.mantle()) {
+			this.releaseGrapple(false);
+		}
 
 		// Sprinting widens the view, zipping along the rope even more. It slides there a bit each frame instead of
 		// jumping (1 - e^(-k*dt) is the same slide no matter the frame rate).
@@ -511,15 +529,50 @@ export class SurfaceWorld {
 	pullGrapple(move, dt) {
 		const toAnchor = this.grapple.anchor.clone().sub(this.camera.position);
 		const left = toAnchor.length() - GRAPPLE_STOP; // how much farther to go
-		if (left <= 0) {
-			this.releaseGrapple(); // made it
-			this.upSpeed += JUMP_SPEED; // ...and hop at the end, so you pop up onto ledges instead of sliding down the wall
+		if (left <= 0) { // made it
+			if (this.mantle()) return false; // hooked near the top: climb onto the roof
+			this.releaseGrapple();
+			this.upSpeed += JUMP_SPEED; // otherwise hop at the end
 			return false;
 		}
 		toAnchor.normalize(); // just the direction now (length 1)
 		this.grapple.velocity.copy(toAnchor).multiplyScalar(GRAPPLE_SPEED);
 		move.copy(toAnchor).multiplyScalar(Math.min(GRAPPLE_SPEED * dt, left)); // last step only goes the rest of the way
 		this.upSpeed = 0;
+		return true;
+	}
+
+	/**
+	 * End of a pull near the top of a building: put the player up on its roof, like climbing over a ledge.
+	 *
+	 *        ___ roof ___          1. a spot MANTLE_INWARD in from the hook, toward the building's middle
+	 *       /      ↓ 2    \        2. look straight down from high above it for the roof (or whatever's there)
+	 *      /   you go here \       3. stand there
+	 *     ✕ hook
+	 *     |   building     |
+	 *
+	 * @returns {boolean} true if it climbed you up (and let go of the rope), false if this wasn't a climb
+	 */
+	mantle() {
+		const { anchor, building } = this.grapple;
+		const wallTop = building.model.position.y + building.height;
+		if (anchor.y < wallTop - MANTLE_BELOW_TOP) return false;                    // hooked too low on the wall
+		if (this.camera.position.distanceTo(anchor) > MANTLE_CLOSE) return false;   // blocked far from the hook
+
+		// Toward the middle of the building, flat (no up/down), but not past the middle on small buildings.
+		const inward = new THREE.Vector3(building.x - anchor.x, 0, building.z - anchor.z);
+		inward.setLength(Math.min(MANTLE_INWARD, inward.length()));
+		const x = anchor.x + inward.x;
+		const z = anchor.z + inward.z;
+
+		// High enough to start above any roof (cottage ridges and roof boxes are only a few units up).
+		const top = this.physics.surfaceBelow(x, wallTop + 10, z, 20);
+		if (top === null || top < wallTop - MANTLE_BELOW_TOP) return false; // no roof there (blown off?): normal ending
+
+		this.releaseGrapple(false);
+		this.camera.position.set(x, top + SPAWN_DROP + EYE_HEIGHT, z); // a hair above it, like spawning (see enter())
+		this.upSpeed = 0;
+		this.fling.set(0, 0, 0);
 		return true;
 	}
 
@@ -695,6 +748,7 @@ export class SurfaceWorld {
 		const impact = building.model.worldToLocal(worldPoint.clone()); // clone: worldToLocal overwrites what it's given
 		if (!building.shards) { // first hit: the whole building is one piece that's still standing
 			building.shards = [{ broken: false, pieces: getSolids(building.model) }];
+			building.startVolume = volumeOfPieces(building.shards[0].pieces); // what 0% damage looks like
 		}
 
 		// Slide between the min and max by strength (clamped so something like 1.5 can't go past the max).
@@ -711,6 +765,12 @@ export class SurfaceWorld {
 		const shards = breakShards(building.shards, impact, reach, seeds, pickShellSeeds(impact, reach));
 		building.shards = dropFloating(shards, standing); // parts left hanging in the air break off too
 		showShards(building.model, building.shards);
+		const wasDestroyed = isDestroyed(building);
+		updateDamage(building); // once per hit, remembered on the building
+		if (!wasDestroyed && isDestroyed(building)) { // this hit knocked it down: counts once, never again
+			taskBuildingDestroyed(this.state);
+			this.showTask();
+		}
 
 		// New shards start flying away from the hit, the standing part gets rebuilt.
 		this.physics.sync(building, { center: impact, reach, speed: MAX_BLAST_SPEED * power });
@@ -744,11 +804,54 @@ export class SurfaceWorld {
 	openTalk() {
 		this.keys.clear(); // stop walking
 		document.exitPointerLock();
-		this.hud.openDialog(() => this.renderer.domElement.requestPointerLock());
+		const onClose = () => this.renderer.domElement.requestPointerLock(); // back to the game
+		const { state } = this;
+		const seed = this.planet.seed;
+		const task = state.task;
+
+		// Finished: hand over the RAM.
+		if (task && isTaskDone(task)) {
+			const gb = claimReward(state, seed);
+			this.hud.setRam(ramOf(state));
+			this.showTask();
+			this.hud.openDialog({ text: doneText(task), detail: `+${gb} GB  →  RAM ${ramOf(state)} / ${PC_RAM_GOAL} GB`, onClose });
+			return;
+		}
+
+		// Still working on it: a reminder.
+		if (task) {
+			this.hud.openDialog({ text: reminderText(task), onClose });
+			return;
+		}
+
+		// Free: offer the planet's next task, if it has any left.
+		const offer = offerFor(state, seed);
+		if (!offer) {
+			this.hud.openDialog({ text: noTasksText(), onClose });
+			return;
+		}
+		this.hud.openDialog({
+			text: offerText(offer, state, seed),
+			detail: `Reward: ${offer.reward} GB RAM`,
+			buttons: [
+				{ label: 'Accept', onClick: () => { acceptTask(state, offer, seed); this.showTask(); } },
+				{ label: 'Not now' },
+			],
+			onClose,
+		});
+	}
+
+	/** Put the current task's goal on the HUD (or clear it if there's no task). */
+	showTask() {
+		this.hud.setObjective(this.state.task ? objectiveText(this.state.task) : null);
 	}
 
 	/** Tear down the world and free GPU memory. Called when leaving the planet. */
 	exit() {
+		// Leaving with a task not handed in fails it (even a finished one: hand it in first).
+		failTask(this.state, this.planet.seed);
+		this.hud.setObjective(null);
+
 		// Three.js doesn't free GPU memory on its own; every geometry and material must be disposed.
 		this.scene.traverse((obj) => {
 			if (obj.geometry) obj.geometry.dispose();
