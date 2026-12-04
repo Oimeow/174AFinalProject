@@ -326,12 +326,12 @@ export function restoreSpaceState(space, ship) {
  * @param {SHIP} ship the ship
  * @param {THREE.Mesh} cameraSphere the camera sphere mesh
  * @param {number} dt delta time in seconds
- * @param {number} fadeTime the amount of time, in seconds, that the fade takes; default to 2.0 seconds
+ * @param {number} invFade a value that controls how long the fade is; larger values will result in slower transitions
  * @param {string} targetPage the page to change to; defaults to ./surface.html
  */
-export function transitionToSurface(space, ship, cameraSphere, dt, fadeTime = 2.0, targetPage = './surface.html') {
+export function transitionToSurface(space, ship, cameraSphere, dt, invFade = 2.0, targetPage = './surface.html') {
 	if (cameraSphere.material.opacity < 1.0) {
-		cameraSphere.material.opacity += dt / fadeTime;
+		cameraSphere.material.opacity += dt / invFade;
 	}
 
 	else if (!window.localStorage.getItem("shipPos")) { // if we don't have a stored save, save and navigate
