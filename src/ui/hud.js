@@ -37,6 +37,7 @@ const STYLE = `
 .hud-toast.shown { opacity: 1; }
 .hud-toast-title { font-size: 30px; font-weight: 700; letter-spacing: 0.04em; }
 .hud-toast-detail { margin-top: 4px; font-size: 16px; font-weight: 600; opacity: 0.85; }
+.hud-fade { position: absolute; inset: 0; background: #fff; opacity: 0; transition: opacity 1s linear; } /* takeoff fade */
 .hud [hidden] { display: none !important; } /* otherwise display: flex above would override the hidden attribute */
 `;
 
@@ -65,9 +66,11 @@ export class Hud {
 					<div class="hud-dialog-buttons"></div>
 				</div>
 			</div>
+			<div class="hud-fade"></div>
 		`;
 		this.planetEl = this.root.querySelector('.hud-planet');
 		this.ramEl = this.root.querySelector('.hud-ram');
+		this.fadeEl = this.root.querySelector('.hud-fade');
 		this.seedEl = this.root.querySelector('.hud-seed');
 		this.promptEl = this.root.querySelector('.hud-prompt');
 		this.objectiveEl = this.root.querySelector('.hud-objective');
@@ -114,6 +117,17 @@ export class Hud {
 	/** @param {number} gb RAM collected so far, shown on the right out of what the PC needs */
 	setRam(gb) {
 		this.ramEl.textContent = `${gb} / ${PC_RAM_GOAL} GB RAM`;
+	}
+
+	/**
+	 * Fade the whole screen to white (the takeoff ends with this, like the landing in space starts with it).
+	 * @param {number} seconds how long the fade takes
+	 * @param {() => void} then runs once it's fully white
+	 */
+	fadeToWhite(seconds, then) {
+		this.fadeEl.style.transitionDuration = `${seconds}s`;
+		this.fadeEl.style.opacity = '1'; // the CSS transition animates it
+		setTimeout(then, seconds * 1000);
 	}
 
 	/** @param {string|null} text the current task's goal, top left (like "Knock down buildings: 0/3"), or null to hide */

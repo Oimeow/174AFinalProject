@@ -52,6 +52,12 @@ const MANTLE_CLOSE = 3;      // ...and only if you're this close to the hook (no
 const MANTLE_INWARD = 1;     // you land this far in from the hook, toward the building's middle
 const NPC_POSITION = new THREE.Vector3(5, 0, -5); // in front of spawn, off to the right
 const ROCKET_POSITION = new THREE.Vector3(-4, 0, 4); // across spawn from the NPC, inside the building-free circle
+// Takeoff: you stay where you're standing (under the rocket) and watch it go up, then the screen fades out.
+const TAKEOFF_IGNITE = 0.5;   // seconds the flame burns before it lifts off
+const TAKEOFF_ACCEL = 6;      // units/s² it speeds up at once it lifts off
+const TAKEOFF_FADE_AT = 2.4;  // seconds after pressing L the fade to white starts
+const TAKEOFF_FADE_TIME = 1;  // seconds the fade takes, then it's off to space
+const SPACE_PAGE = './index.html';
 const GRID_SPACING = 2; // visual only distance between the ground grid lines
 const SPAWN_FLAT_RADIUS = 15; // ground is flat this close to spawn (the NPC stands here), hills fade in by 2.5x this
 // Task markers
@@ -195,13 +201,14 @@ export class SurfaceWorld {
 		this.talkZoneCenter = this.npc.userData.talkZone.getWorldPosition(new THREE.Vector3()); // NPC never moves, so compute once
 		this.inTalkZone = false;
 
-		// Your parked rocket, solid so you walk around it. Stand in its ring to take off.
+		// Your parked rocket, solid so you walk around it. Stand in its ring and press L to leave (see tryTakeoff()).
 		this.rocket = createRocket();
 		this.rocket.position.set(ROCKET_POSITION.x, this.terrainHeight(ROCKET_POSITION.x, ROCKET_POSITION.z), ROCKET_POSITION.z);
 		this.scene.add(this.rocket);
 		const { x: rx, y: ry, z: rz } = this.rocket.position;
 		this.physics.addSolidCylinder(rx, ry, rz, ROCKET_RADIUS, ROCKET_HEIGHT);
 		this.inLaunchZone = false;
+		this.takeoff = null; // { time, ground, fading } while the takeoff plays
 
 		// The task marker: one beam, moved to whatever the task points at (hidden when there's nothing). See updateMarker().
 		this.beam = createBeam();
@@ -521,6 +528,10 @@ export class SurfaceWorld {
 	/** @param {number} dt seconds since last frame */
 
 	update(dt) {
+		if (this.takeoff) { // leaving: the takeoff plays, and nothing else moves
+			this.updateTakeoff(dt);
+			return;
+		}
 
 		// WASD as a direction relative to the camera, where -Z is forward and +X is right.
 		const move = new THREE.Vector3();
@@ -734,6 +745,7 @@ export class SurfaceWorld {
 
 	// Arrow functions so this still means the world when the browser calls them as event listeners.
 	handleClick = () => {
+		if (this.takeoff) return; // no bombs from the launch pad
 		if (document.pointerLockElement !== this.renderer.domElement) {
 			this.renderer.domElement.requestPointerLock(); // first click: hides cursor, gives raw mouse movement. Esc releases.
 			return;
@@ -900,6 +912,7 @@ export class SurfaceWorld {
 	// event.code is the physical key, so WASD works on any keyboard layout hopefully but everyone should be on WASD so it's chill
 	handleKeyDown = (event) => {
 		this.keys.add(event.code);
+		if (this.takeoff) return; // no controls while taking off
 		if (event.code === 'KeyE' && !event.repeat && this.inTalkZone && !this.hud.isDialogOpen) {
 			this.openTalk();
 		}
@@ -907,7 +920,7 @@ export class SurfaceWorld {
 		if (event.code === 'KeyF' && !event.repeat && this.target) this.shatter(this.target, this.targetPoint, CLICK_STRENGTH);
 		if (event.code === 'KeyQ' && !event.repeat && !this.hud.isDialogOpen) this.toggleGrapple();
 
-		if (event.code === 'KeyL' && !event.repeat) navigation.back();
+		if (event.code === 'KeyL' && !event.repeat && this.inLaunchZone && !this.hud.isDialogOpen) this.tryTakeoff();
 	};
 	handleKeyUp = (event) => this.keys.delete(event.code);
 	handleBlur = () => this.keys.clear(); // if window lost focus: forget held keys so you don't keep walking
@@ -954,6 +967,62 @@ export class SurfaceWorld {
 			],
 			onClose,
 		});
+	}
+
+	/** L in the rocket's ring: take off, but first warn that leaving fails a task you haven't handed in. */
+	tryTakeoff() {
+		const task = this.state.task;
+		if (!task) {
+			this.startTakeoff();
+			return;
+		}
+		this.keys.clear();
+		document.exitPointerLock(); // free the mouse for the buttons
+		const why = isTaskDone(task) ? "You haven't handed in your task yet." : "Your task isn't done yet.";
+		this.hud.openDialog({
+			text: `${why} Leaving now fails it.`,
+			buttons: [{ label: 'Take off', onClick: () => this.startTakeoff() }, { label: 'Stay' }],
+			onClose: () => this.renderer.domElement.requestPointerLock(),
+		});
+	}
+
+	/** Point of no return: fail any task (leaving does that), then play the takeoff (updateTakeoff()) and go to space. */
+	startTakeoff() {
+		// The task fails here, not in exit(): the page just changes, so exit() never gets to run.
+		failTask(this.state, this.planet.seed);
+		if (this.grapple) this.releaseGrapple(false);
+		this.keys.clear();
+		this.hud.setPrompt(null);
+		this.hud.setObjective(null);
+		this.hud.setMarker(null);
+		this.beam.visible = false;
+
+		this.takeoff = { time: 0, ground: this.rocket.position.y, fading: false };
+		this.rocket.userData.flame.visible = true;
+		this.rocket.userData.pad.visible = false; // the ring is part of the rocket, so it would fly up with it
+	}
+
+	/** One frame of the takeoff: the rocket lifts off speeding up while you watch from below, then fade out and leave. */
+	updateTakeoff(dt) {
+		const takeoff = this.takeoff;
+		takeoff.time += dt;
+		const flying = Math.max(0, takeoff.time - TAKEOFF_IGNITE); // seconds since it left the ground (0 until then)
+		this.rocket.position.y = takeoff.ground + 0.5 * TAKEOFF_ACCEL * flying * flying; // height = a t² / 2
+		this.rocket.userData.flame.scale.y = 1 + flying; // the flame gets longer as it climbs
+
+		// You don't move, the camera just turns to keep the rocket's middle in view.
+		const { x, y, z } = this.rocket.position;
+		this.camera.lookAt(x, y + ROCKET_HEIGHT / 2, z);
+
+		if (takeoff.time >= TAKEOFF_FADE_AT && !takeoff.fading) {
+			takeoff.fading = true;
+			this.hud.fadeToWhite(TAKEOFF_FADE_TIME, () => this.goToSpace());
+		}
+	}
+
+	/** Off to the space page (it puts the ship back where it was from what it saved when you landed). */
+	goToSpace() {
+		window.location.assign(SPACE_PAGE);
 	}
 
 	/**
