@@ -3,7 +3,7 @@ import * as SPACE from './space.js';
 import * as SHIP from './ship.js';
 import { PointerLockControls } from 'three/examples/jsm/controls/PointerLockControls.js';
 import * as helper from '../helpers.js';
-import { PC_RAM_GOAL } from './constants.js';
+import { PC_RAM_GOAL, WIN_PAN_TIME, WIN_VIEW_SCALE } from './constants.js';
 import { loadState, saveState } from './state.js';
 
 const clock = new THREE.Clock();
@@ -117,6 +117,40 @@ function rememberPlanet(planet) {
 	saveState(state);
 }
 
+let won = false; // set once the win condition is met: from then on the camera plays the victory pan instead of following the ship
+let winClock = 0; // seconds since winning
+const panFrom = { position: new THREE.Vector3(), quaternion: new THREE.Quaternion() }; // where the camera was when you won
+const panTo = { position: new THREE.Vector3(), quaternion: new THREE.Quaternion() };   // up above, looking down at the star
+
+/**
+ * Start the victory pan: let go of the mouse, and work out where the camera starts and where it ends up
+ * (high above the star, far enough back to see every planet's orbit).
+ */
+function startWin() {
+	won = true;
+	controls.unlock();
+
+	panFrom.position.copy(camera.position);
+	panFrom.quaternion.copy(camera.quaternion);
+
+	const outer = space.planets.at(-1).orbitRadius * WIN_VIEW_SCALE; // the last planet is the farthest out
+	panTo.position.set(0, outer, outer); // up and back at 45 degrees, so you see the orbits as ellipses, not flat lines
+	const star = space.star.obj.position;
+	panTo.quaternion.setFromRotationMatrix(new THREE.Matrix4().lookAt(panTo.position, star, camera.up)); // same math camera.lookAt does
+}
+
+/**
+ * Move the camera a bit further along the pan. Eases in and out so it doesn't jerk at either end.
+ * @param {number} dt seconds since last frame
+ */
+function updateWin(dt) {
+	winClock += dt;
+	const t = Math.min(winClock / WIN_PAN_TIME, 1);
+	const ease = t * t * (3 - 2 * t); // smoothstep: slow, fast, slow
+	camera.position.lerpVectors(panFrom.position, panTo.position, ease);
+	camera.quaternion.slerpQuaternions(panFrom.quaternion, panTo.quaternion, ease);
+}
+
 function toggleOrbitingPause() {
 	orbitingEnabled = !orbitingEnabled;
 }
@@ -127,6 +161,13 @@ function animate() {
 	const dt = clock.getDelta();  // delta time
 
 	if (orbitingEnabled) { SPACE.updateSpace(space, dt); }
+
+	// won: just the pan from here on (no flying, landing or fuel), planets keep orbiting for the view
+	if (won) {
+		updateWin(dt);
+		renderer.render(scene, camera);
+		return;
+	}
 
 	// ship cam logic
 	ship.update(dt);
@@ -174,8 +215,8 @@ function animate() {
 	}
 
 
-	if (helper.returnWinCondition(space.star, ship, 100, 500, PC_RAM_GOAL)) {
-		// TODO victory animation
+	if (helper.returnWinCondition(space.star, ship, 600, 500, PC_RAM_GOAL)) {
+		startWin(); // runs once: next frame takes the `won` branch at the top
 	}
 
 	renderer.render( scene, camera );

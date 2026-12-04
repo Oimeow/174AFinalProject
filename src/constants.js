@@ -6,6 +6,8 @@
 // ---- Whole game ----
 
 export const PC_RAM_GOAL = 16;           // GB of RAM the PC needs: collecting this much wins
+export const WIN_PAN_TIME = 4;           // seconds the camera takes to pull back from the ship to the whole solar system
+export const WIN_VIEW_SCALE = 1.1;       // how far out the camera ends up, in "outermost orbits" (bigger = more space around it)
 
 // ---- Surface world ----
 
