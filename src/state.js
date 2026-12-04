@@ -5,7 +5,7 @@ const STORAGE_KEY = 'ramageddon-state'; // the name our save is stored under
 
 /**
  * A brand new game. Only plain data in here (numbers, strings, arrays, objects), because it gets saved as JSON.
- * No meshes or Vector3s: save the numbers needed to rebuild them instead.
+ * No meshes or Vector3s save the numbers needed to rebuild them instead.
  */
 function createNewState() {
 	return {
@@ -14,9 +14,12 @@ function createNewState() {
 		currentPlanet: null, // index into space.planets of where you landed, null = in space
 		ship: {
 			position: [0, 5, 140], // x, y, z (same as the starting camera in main.js)
-			fuel: 100,             // placeholder until we decide on fuel
+			fuel: 100,             // PLACEHOLDER until we decide on fuel
 		},
-		inventory: [],       // RAM parts collected
+		inventory: [],       // RAM collected from tasks: { gb, planet } each
+		task: null,          // the one task you're on: { type, goal, reward, progress, ... }, see systems/tasks.js
+		surfaceProgress: {}, // per planet seed: { done, failed } = tasks finished there, and why the last one failed (or null)
+		destroyed: {},       // per planet seed: ["cx,cz,index", ...] = buildings knocked down for good, see systems/ruins.js
 	};
 }
 
