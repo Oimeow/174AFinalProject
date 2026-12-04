@@ -302,8 +302,10 @@ export function restoreSpaceState(space, ship) {
 	ship.obj.lookAt(savedShipPos["x"] + savedShipPos["dir"]["x"], 
 					savedShipPos["y"] + savedShipPos["dir"]["y"], 
 					savedShipPos["z"] + savedShipPos["dir"]["z"])
-	ship.fuelLevel = savedShipFuel["fuelLevel"];
-	ship.maxFuelLevel = savedShipFuel["maxFuelLevel"];
+	if (savedShipFuel) {	// a save from before fuel existed has none: keep the ship's starting fuel
+		ship.fuelLevel = savedShipFuel["fuelLevel"];
+		ship.maxFuelLevel = savedShipFuel["maxFuelLevel"];
+	}
 
 	window.localStorage.removeItem("shipPos");
 	window.localStorage.removeItem("star");

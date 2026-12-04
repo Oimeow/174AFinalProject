@@ -58,6 +58,18 @@ export class ShardPhysics {
 	}
 
 	/**
+	 * Something solid and round that never moves or breaks (the parked rocket), so the player walks around it.
+	 * @param {number} x middle of its base
+	 * @param {number} y bottom
+	 * @param {number} z
+	 * @param {number} radius
+	 * @param {number} height
+	 */
+	addSolidCylinder(x, y, z, radius, height) {
+		this.world.createCollider(RAPIER.ColliderDesc.cylinder(height / 2, radius).setTranslation(x, y + height / 2, z));
+	}
+
+	/**
 	 * Try to move the player, stopping at (and sliding along) anything in the way.
 	 * @param {THREE.Vector3} feet where the player's feet are, gets moved to where they end up
 	 * @param {THREE.Vector3} move how far to try to go this frame
