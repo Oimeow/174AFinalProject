@@ -303,7 +303,7 @@ export function restoreSpaceState(space, ship) {
 					savedShipPos["y"] + savedShipPos["dir"]["y"], 
 					savedShipPos["z"] + savedShipPos["dir"]["z"])
 	ship.fuelLevel = savedShipFuel["fuelLevel"];
-	ship.maxFuelLevel = savedShipFuel["maxFuellevel"];
+	ship.maxFuelLevel = savedShipFuel["maxFuelLevel"];
 
 	window.localStorage.removeItem("shipPos");
 	window.localStorage.removeItem("star");
