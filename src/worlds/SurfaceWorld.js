@@ -23,6 +23,7 @@ import {
 	needsOf, markerTargetOf, townsWanted, setTaskTowns,
 } from '../systems/tasks.js';
 import { createNpc, TALK_RADIUS } from '../models/npc.js';
+import { createRocket, PAD_RADIUS, ROCKET_RADIUS, ROCKET_HEIGHT } from '../models/rocket.js';
 import { createCottage, createTower, disposeBuilding, getSolids, setBuildingHighlight, setBuildingTint, showShards, createRubble } from '../models/building.js';
 import { createBeam } from '../models/marker.js';
 import { addRuin, isRuined, ruinsIn } from '../systems/ruins.js';
@@ -50,6 +51,7 @@ const MANTLE_BELOW_TOP = 1;  // hooked this close below the top of the walls (or
 const MANTLE_CLOSE = 3;      // ...and only if you're this close to the hook (not blocked halfway there)
 const MANTLE_INWARD = 1;     // you land this far in from the hook, toward the building's middle
 const NPC_POSITION = new THREE.Vector3(5, 0, -5); // in front of spawn, off to the right
+const ROCKET_POSITION = new THREE.Vector3(-4, 0, 4); // across spawn from the NPC, inside the building-free circle
 const GRID_SPACING = 2; // visual only distance between the ground grid lines
 const SPAWN_FLAT_RADIUS = 15; // ground is flat this close to spawn (the NPC stands here), hills fade in by 2.5x this
 // Task markers
@@ -192,6 +194,14 @@ export class SurfaceWorld {
 		this.scene.add(this.npc);
 		this.talkZoneCenter = this.npc.userData.talkZone.getWorldPosition(new THREE.Vector3()); // NPC never moves, so compute once
 		this.inTalkZone = false;
+
+		// Your parked rocket, solid so you walk around it. Stand in its ring to take off.
+		this.rocket = createRocket();
+		this.rocket.position.set(ROCKET_POSITION.x, this.terrainHeight(ROCKET_POSITION.x, ROCKET_POSITION.z), ROCKET_POSITION.z);
+		this.scene.add(this.rocket);
+		const { x: rx, y: ry, z: rz } = this.rocket.position;
+		this.physics.addSolidCylinder(rx, ry, rz, ROCKET_RADIUS, ROCKET_HEIGHT);
+		this.inLaunchZone = false;
 
 		// The task marker: one beam, moved to whatever the task points at (hidden when there's nothing). See updateMarker().
 		this.beam = createBeam();
@@ -580,7 +590,12 @@ export class SurfaceWorld {
 		const dx = this.camera.position.x - this.talkZoneCenter.x;
 		const dz = this.camera.position.z - this.talkZoneCenter.z;
 		this.inTalkZone = Math.hypot(dx, dz) < TALK_RADIUS;
-		this.hud.setPrompt(this.inTalkZone && !this.hud.isDialogOpen ? 'Press E to talk' : null);
+		// Standing in the rocket's ring? Same idea.
+		const rdx = this.camera.position.x - this.rocket.position.x;
+		const rdz = this.camera.position.z - this.rocket.position.z;
+		this.inLaunchZone = Math.hypot(rdx, rdz) < PAD_RADIUS;
+		const prompt = this.inTalkZone ? 'Press E to talk' : this.inLaunchZone ? 'Press L to take off' : null;
+		this.hud.setPrompt(this.hud.isDialogOpen ? null : prompt);
 
 		// 'YXZ' = turn (yaw) first, then tilt (pitch), so looking up/down never tips the horizon sideways.
 
