@@ -27,6 +27,9 @@
 	</head>
 	<body>
 		<p id="fuelInfo">Welcome to Ramageddon! Loading game...</p>
+		<!-- wipes every save (space and surface share it) and starts over -->
+		<button onclick="localStorage.clear(); location.reload();"
+			style="position: fixed; top: 10px; right: 10px; z-index: 20;">Reset save</button>
 		<script type="module" src="src/main.js"></script>
 	</body>
 </html>
