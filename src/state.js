@@ -11,7 +11,7 @@ function createNewState() {
 	return {
 		systemSeed: Math.floor(Math.random() * 2 ** 31), // same seed -> same star system
 		spaceTime: 0,        // seconds spent in space, so planets go back to the same spot in their orbits
-		currentPlanet: null, // index into space.planets of where you landed, null = in space
+		currentPlanet: null, // the planet you landed on: { index, color, radius, mass } (written by main.js), null = none yet
 		ship: {
 			position: [0, 5, 140], // x, y, z (same as the starting camera in main.js)
 			fuel: 100,             // PLACEHOLDER until we decide on fuel
