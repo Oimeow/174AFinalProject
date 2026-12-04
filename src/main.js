@@ -5,6 +5,7 @@ import { PointerLockControls } from 'three/examples/jsm/controls/PointerLockCont
 import * as helper from '../helpers.js';
 import { PC_RAM_GOAL, WIN_PAN_TIME, WIN_VIEW_SCALE } from './constants.js';
 import { loadState, saveState } from './state.js';
+import { popConfetti } from './ui/confetti.js';
 
 const clock = new THREE.Clock();
 const scene = new THREE.Scene();
@@ -119,6 +120,7 @@ function rememberPlanet(planet) {
 
 let won = false; // set once the win condition is met: from then on the camera plays the victory pan instead of following the ship
 let winClock = 0; // seconds since winning
+let celebrated = false; // confetti has gone off (once, when the pan lands)
 const panFrom = { position: new THREE.Vector3(), quaternion: new THREE.Quaternion() }; // where the camera was when you won
 const panTo = { position: new THREE.Vector3(), quaternion: new THREE.Quaternion() };   // up above, looking down at the star
 
@@ -149,6 +151,11 @@ function updateWin(dt) {
 	const ease = t * t * (3 - 2 * t); // smoothstep: slow, fast, slow
 	camera.position.lerpVectors(panFrom.position, panTo.position, ease);
 	camera.quaternion.slerpQuaternions(panFrom.quaternion, panTo.quaternion, ease);
+
+	if (t === 1 && !celebrated) { // pan just finished
+		celebrated = true;
+		popConfetti();
+	}
 }
 
 function toggleOrbitingPause() {
