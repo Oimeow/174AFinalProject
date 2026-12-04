@@ -991,7 +991,7 @@ export class SurfaceWorld {
 		this.hud.setRam(ramOf(this.state));
 		this.hud.setFuel(fuel);
 		this.talk({
-			text: `"Pleasure doing business. That's ${added} more fuel in your tank."`,
+			text: `"Pleasure doing business. That's ${Math.round(added)} more fuel in your tank."`,
 			detail: `−1 GB  →  RAM ${ramOf(this.state)} / ${PC_RAM_GOAL} GB  ·  ⛽ ${Math.round(fuel.fuelLevel)} / ${fuel.maxFuelLevel}`,
 		});
 	}
