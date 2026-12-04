@@ -112,7 +112,7 @@ function animate() {
 		rememberPlanet(collidingPlanetsList[0]);
 	}
 	if (landing) {
-		helper.transitionToSurface(space, ship, cameraSphere, dt);
+		helper.transitionToSurface(space, ship, cameraSphere, dt, 0.1);
 	}
 	// kill the game if the player does an Icarus
 	else if (isCollidingWithSun && !(cameraSphere.material.color.equals(red))) {
