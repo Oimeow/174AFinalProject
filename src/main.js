@@ -3,6 +3,7 @@ import * as SPACE from './space.js';
 import * as SHIP from './ship.js';
 import { PointerLockControls } from 'three/examples/jsm/controls/PointerLockControls.js';
 import * as helper from '../helpers.js';
+import { PC_RAM_GOAL } from './constants.js';
 
 const clock = new THREE.Clock();
 const scene = new THREE.Scene();
@@ -113,6 +114,11 @@ function animate() {
 	}
 	else {
 		document.getElementById("fuelInfo").style.color = "white";
+	}
+
+
+	if (helper.returnWinCondition(space.star, ship, 100, 500, PC_RAM_GOAL)) {
+		// TODO victory animation
 	}
 
 	renderer.render( scene, camera );

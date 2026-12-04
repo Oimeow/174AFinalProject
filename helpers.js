@@ -358,7 +358,7 @@ export function returnWinCondition(spaceStar, ship, minDist, minFuel, minRam) {
 	let ram = 0;
 
 	let surfaceState = JSON.parse(window.localStorage.getItem("ramageddon-state"));
-	console.log(surfaceState.inventory);
+	if (!surfaceState) return;
 	let inventoryArray = surfaceState.inventory;
 	for (let i = 0; i < inventoryArray.length; i++) {
 		ram += inventoryArray[i]["gb"];
