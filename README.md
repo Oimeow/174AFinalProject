@@ -8,6 +8,7 @@ Kevin Wong (rectangles@ucla.edu | 806222091 | kwong05)
 
 ## Setup
 ```
+$ npm install @dimforge/rapier3d-compat
 $ npm install vite
 $ npx vite
 ```
