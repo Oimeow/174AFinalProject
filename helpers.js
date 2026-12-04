@@ -341,3 +341,35 @@ export function transitionToSurface(space, ship, cameraSphere, dt, invFade = 2.0
 		navigation.navigate(targetPage);	// we can't do speculation rules for non-chromium browsers
 	}
 }
+
+/**
+ * Returns true if win condition is met. This is a combination of distance from the star, fuel remaining, and collected RAM.
+ * @param {Star} spaceStar the star in space. You can get this with space.star
+ * @param {Ship} ship the ship
+ * @param {Number} minDist the minimum distance, away from the star, required to win
+ * @param {Number} minFuel the minimum amount of fuel required to win
+ * @param {Number} minRam the minimum amount of RAM required to win
+ */
+export function returnWinCondition(spaceStar, ship, minDist, minFuel, minRam) {
+	let starPos = spaceStar.obj.position;
+	let shipPos = ship.position;
+	let distance = starPos.distanceTo(shipPos);
+
+	let fuel = ship.fuelLevel;
+	
+	let ram = 0;
+
+	let surfaceState = JSON.parse(window.localStorage.getItem("ramageddon-state"));
+	if (!surfaceState) return;
+	let inventoryArray = surfaceState.inventory;
+	for (let i = 0; i < inventoryArray.length; i++) {
+		ram += inventoryArray[i]["gb"];
+	}
+	
+	if ((distance >= minDist) && (fuel >= minFuel) && (ram >= minRam)) {
+		return true;
+	}
+
+	return false;
+}
+
