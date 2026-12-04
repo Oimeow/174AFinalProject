@@ -65,6 +65,10 @@ function start() {
 }
 
 let orbitingEnabled = true;
+
+let landing = false; // touched a planet: the fade to its surface keeps going until it's done, even if you fly out
+let canLand = false; // true once you've been clear of every planet (coming back from one puts you touching it)
+
 function toggleOrbitingPause() {
 	orbitingEnabled = !orbitingEnabled;
 }
@@ -84,7 +88,10 @@ function animate() {
 	let collidingPlanetsList = helper.listCollidingPlanets(ship.mesh, space.planets);
 	let isCollidingWithSun = helper.isColliding(ship.mesh, space.star.obj);
 	let red = new THREE.Color(1, 0, 0);
-	if (collidingPlanetsList.length > 0) {
+	const touchingPlanet = collidingPlanetsList.length > 0;
+	if (!touchingPlanet) canLand = true;
+	if (touchingPlanet && canLand) landing = true; // one touch is enough
+	if (landing) {
 		helper.transitionToSurface(space, ship, cameraSphere, dt);
 	}
 	// kill the game if the player does an Icarus
