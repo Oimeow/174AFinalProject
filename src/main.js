@@ -6,6 +6,7 @@ import * as helper from '../helpers.js';
 import { PC_RAM_GOAL, WIN_PAN_TIME, WIN_VIEW_SCALE } from './constants.js';
 import { loadState, saveState } from './state.js';
 import { popConfetti } from './ui/confetti.js';
+import { showCongrats } from './ui/congrats.js';
 
 const clock = new THREE.Clock();
 const scene = new THREE.Scene();
@@ -155,6 +156,7 @@ function updateWin(dt) {
 	if (t === 1 && !celebrated) { // pan just finished
 		celebrated = true;
 		popConfetti();
+		showCongrats();
 	}
 }
 
