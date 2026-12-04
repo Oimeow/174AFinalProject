@@ -8,10 +8,10 @@ Kevin Wong (rectangles@ucla.edu | 806222091 | kwong05)
 
 ## Setup
 ```
-$ npm install @dimforge/rapier3d-compat
-$ npm install vite
+$ npm install
 $ npx vite
 ```
+This will install 3js and Rapier (physics engine)
 
 ## Playing the game
 There are two contexts that you'll play in: in space and on the surface of a planet.
