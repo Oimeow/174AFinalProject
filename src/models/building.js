@@ -185,9 +185,34 @@ export function createTower(width, depth, height, color, styleRng) {
  * @param {boolean} on true to highlight, false to go back to normal
  */
 export function setBuildingHighlight(building, on) {
+	building.userData.highlighted = on;
+	applyGlow(building);
+}
+
+const HIGHLIGHT_GLOW = new THREE.Color(0x444444); // grey glow brightens any color
+const TINTS = {
+	target: new THREE.Color(0x663300),  // orange: a task wants this one
+	protect: new THREE.Color(0x002266), // blue: a task wants this one left standing
+};
+
+/**
+ * Tint a building for a task (or stop).
+ * @param {THREE.Group} building from createCottage() or createTower()
+ * @param {'target'|'protect'|null} tint
+ */
+export function setBuildingTint(building, tint) {
+	building.userData.tint = tint;
+	applyGlow(building);
+}
+
+/** Both glows add up, so a tinted building you're aiming at keeps its color, just brighter. */
+function applyGlow(building) {
+	const glow = new THREE.Color(0x000000); // black = no glow
+	if (building.userData.highlighted) glow.add(HIGHLIGHT_GLOW);
+	if (building.userData.tint) glow.add(TINTS[building.userData.tint]);
 	building.traverse((obj) => {
 		if (!obj.isMesh) return;
-		for (const material of materialsOf(obj)) material.emissive.setHex(on ? 0x444444 : 0x000000); // grey glow brightens any color; black = none
+		for (const material of materialsOf(obj)) material.emissive.copy(glow);
 	});
 }
 
@@ -329,6 +354,46 @@ function flatUv(point, normal) {
 /** A mesh's materials as a list. Shards have a list already, normal parts have just one. */
 function materialsOf(mesh) {
 	return [mesh.material].flat();
+}
+
+// ---- rubble (a building knocked down on an earlier visit) ----
+const RUBBLE_HEIGHT = 0.4;      // tallest piece. Under STEP_HEIGHT, so you walk right over the pile (it has no collision)
+const RUBBLE_PER_AREA = 1 / 3;  // pieces per square unit of footprint
+const RUBBLE_MAX_PIECES = 40;
+const RUBBLE_DARK_SHARE = 0.4;  // share of pieces in the darker color (burnt, dirty)
+const RUBBLE_DARKEN = 0.55;
+const SLAB_HEIGHT = 0.06;       // the flat foundation left under the pile
+
+/**
+ * A low pile of broken pieces where a building used to stand, in its colors.
+ * All pieces get merged into 2 meshes (normal color, dark), so a pile costs 2 draw calls no matter how many pieces.
+ * @param {number} width footprint, same as the building's
+ * @param {number} depth
+ * @param {THREE.Color} color the building's wall color
+ * @param {() => number} rng seeded, so the pile looks the same every time it loads
+ * @returns {THREE.Group}
+ */
+export function createRubble(width, depth, color, rng) {
+	const light = [];
+	const dark = [BOX.clone().scale(width, SLAB_HEIGHT, depth).translate(0, SLAB_HEIGHT / 2, 0)]; // foundation slab
+	const count = Math.min(RUBBLE_MAX_PIECES, Math.round(width * depth * RUBBLE_PER_AREA));
+	for (let i = 0; i < count; i++) {
+		const size = new THREE.Vector3(0.4 + rng() * 0.9, 0.1 + rng() * (RUBBLE_HEIGHT - 0.1), 0.4 + rng() * 0.9);
+		const spot = new THREE.Vector3((rng() - 0.5) * width, size.y / 2, (rng() - 0.5) * depth);
+		const turn = new THREE.Quaternion().setFromAxisAngle(Y_AXIS, rng() * Math.PI); // only around y: tilting would poke higher
+		const piece = BOX.clone().applyMatrix4(new THREE.Matrix4().compose(spot, turn, size));
+		(rng() < RUBBLE_DARK_SHARE ? dark : light).push(piece);
+	}
+
+	const rubble = new THREE.Group();
+	for (const [pieces, shade] of [[light, 1], [dark, RUBBLE_DARKEN]]) {
+		if (pieces.length === 0) continue;
+		const geometry = mergeGeometries(pieces);
+		pieces.forEach((piece) => piece.dispose()); // copied into the merged one
+		const material = new THREE.MeshPhongMaterial({ ...WOOD, color: color.clone().multiplyScalar(shade) });
+		rubble.add(new THREE.Mesh(geometry, material));
+	}
+	return rubble;
 }
 
 /**

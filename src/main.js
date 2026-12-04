@@ -85,7 +85,7 @@ function animate() {
 	let isCollidingWithSun = helper.isColliding(ship.mesh, space.star.obj);
 	let red = new THREE.Color(1, 0, 0);
 	if (collidingPlanetsList.length > 0) {
-		helper.transitionToSurface(space, ship, cameraSphere, dt);
+		helper.transitionToSurface(space, ship, cameraSphere, dt, 0.1);
 	}
 	// kill the game if the player does an Icarus
 	else if (isCollidingWithSun && !(cameraSphere.material.color.equals(red))) {
@@ -101,7 +101,19 @@ function animate() {
 		cameraSphere.material.opacity = 0.0;	
 	}
 
+	// print the fuel level
+	document.getElementById("fuelInfo").textContent = 
+	"Fuel Remaining: " + 
+	Math.round(ship.fuelLevel) + " / " + 
+	ship.maxFuelLevel;
 
+	// fuel level changes colors when <= 25%
+	if ((ship.fuelLevel / ship.maxFuelLevel) <= 0.25) {
+		document.getElementById("fuelInfo").style.color = "red";
+	}
+	else {
+		document.getElementById("fuelInfo").style.color = "white";
+	}
 
 	renderer.render( scene, camera );
 }

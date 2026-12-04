@@ -228,6 +228,11 @@ export function saveSpaceState(space, ship) {
 			"z": ship.obj.position.z,
 			"dir": dir
 		}))
+	
+	window.localStorage.setItem("shipFuel", JSON.stringify({
+		"fuelLevel" : ship.fuelLevel,
+		"maxFuelLevel": ship.maxFuelLevel
+	}))
 }
 
 /**
@@ -244,6 +249,7 @@ export function restoreSpaceState(space, ship) {
 	let savedPlanets = JSON.parse(window.localStorage.getItem("planets"));
 	let savedStar = JSON.parse(window.localStorage.getItem("star"));
 	let savedShipPos = JSON.parse(window.localStorage.getItem("shipPos"));
+	let savedShipFuel = JSON.parse(window.localStorage.getItem("shipFuel"));
 	
 	// if something doesn't check out, stop work
 	if (!(savedPlanets && savedShipPos)) {
@@ -291,15 +297,18 @@ export function restoreSpaceState(space, ship) {
 	}
 
 
-	// restore ship position
+	// restore ship position and fuel
 	ship.obj.position.set(savedShipPos["x"], savedShipPos["y"], savedShipPos["z"]);
 	ship.obj.lookAt(savedShipPos["x"] + savedShipPos["dir"]["x"], 
 					savedShipPos["y"] + savedShipPos["dir"]["y"], 
 					savedShipPos["z"] + savedShipPos["dir"]["z"])
+	ship.fuelLevel = savedShipFuel["fuelLevel"];
+	ship.maxFuelLevel = savedShipFuel["maxFuelLevel"];
 
 	window.localStorage.removeItem("shipPos");
 	window.localStorage.removeItem("star");
 	window.localStorage.removeItem("planets");
+	window.localStorage.removeItem("shipFuel");
 	console.log("restoreSpaceState: localStorage cleared");
 }
 
@@ -317,12 +326,12 @@ export function restoreSpaceState(space, ship) {
  * @param {SHIP} ship the ship
  * @param {THREE.Mesh} cameraSphere the camera sphere mesh
  * @param {number} dt delta time in seconds
- * @param {number} fadeTime the amount of time, in seconds, that the fade takes; default to 2.0 seconds
+ * @param {number} invFade a value that controls how long the fade is; larger values will result in slower transitions
  * @param {string} targetPage the page to change to; defaults to ./surface.html
  */
-export function transitionToSurface(space, ship, cameraSphere, dt, fadeTime = 2.0, targetPage = './surface.html') {
+export function transitionToSurface(space, ship, cameraSphere, dt, invFade = 2.0, targetPage = './surface.html') {
 	if (cameraSphere.material.opacity < 1.0) {
-		cameraSphere.material.opacity += dt / fadeTime;
+		cameraSphere.material.opacity += dt / invFade;
 	}
 
 	else if (!window.localStorage.getItem("shipPos")) { // if we don't have a stored save, save and navigate
