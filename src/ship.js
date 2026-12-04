@@ -109,7 +109,6 @@ export class Ship
      */
     update(dt)
     {
-        console.log("current fuel:", this.fuelLevel);
         const k = this.keys;
         this.yaw += (k.has("ArrowLeft") - k.has("ArrowRight")) * this.turnRate * dt;
         this.pitch = 0;

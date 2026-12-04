@@ -101,7 +101,19 @@ function animate() {
 		cameraSphere.material.opacity = 0.0;	
 	}
 
+	// print the fuel level
+	document.getElementById("fuelInfo").textContent = 
+	"Fuel Remaining: " + 
+	Math.round(ship.fuelLevel) + " / " + 
+	ship.maxFuelLevel;
 
+	// fuel level changes colors when <= 25%
+	if ((ship.fuelLevel / ship.maxFuelLevel) <= 0.25) {
+		document.getElementById("fuelInfo").style.color = "red";
+	}
+	else {
+		document.getElementById("fuelInfo").style.color = "white";
+	}
 
 	renderer.render( scene, camera );
 }
