@@ -3,6 +3,7 @@ import * as SPACE from './space.js';
 import * as SHIP from './ship.js';
 import { PointerLockControls } from 'three/examples/jsm/controls/PointerLockControls.js';
 import * as helper from '../helpers.js';
+import { loadState, saveState } from './state.js';
 
 const clock = new THREE.Clock();
 const scene = new THREE.Scene();
@@ -69,6 +70,22 @@ let orbitingEnabled = true;
 let landing = false; // touched a planet: the fade to its surface keeps going until it's done, even if you fly out
 let canLand = false; // true once you've been clear of every planet (coming back from one puts you touching it)
 
+/**
+ * Write down which planet you're landing on, in the save the surface page reads (state.js), so it can build that
+ * planet's world (its own seed, colors and gravity) instead of the same one every time.
+ * @param {Planet} planet the one the ship touched
+ */
+function rememberPlanet(planet) {
+	const state = loadState();
+	state.currentPlanet = {
+		index: space.planets.indexOf(planet), // which planet in the system: its world's seed comes from this
+		color: planet.mesh.material.color.getHex(),
+		radius: planet.radius,
+		mass: planet.mass,
+	};
+	saveState(state);
+}
+
 function toggleOrbitingPause() {
 	orbitingEnabled = !orbitingEnabled;
 }
@@ -90,7 +107,10 @@ function animate() {
 	let red = new THREE.Color(1, 0, 0);
 	const touchingPlanet = collidingPlanetsList.length > 0;
 	if (!touchingPlanet) canLand = true;
-	if (touchingPlanet && canLand) landing = true; // one touch is enough
+	if (touchingPlanet && canLand && !landing) { // one touch is enough
+		landing = true;
+		rememberPlanet(collidingPlanetsList[0]);
+	}
 	if (landing) {
 		helper.transitionToSurface(space, ship, cameraSphere, dt);
 	}

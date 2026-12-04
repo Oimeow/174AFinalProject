@@ -15,6 +15,8 @@
 			import * as THREE from 'three';
 			import { SurfaceWorld } from './src/worlds/SurfaceWorld.js';
 			import { Hud } from './src/ui/hud.js';
+			import { loadState } from './src/state.js';
+			import { planetParams } from './src/systems/planets.js';
 
 			const renderer = new THREE.WebGLRenderer({ antialias: true });
 			renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
@@ -25,9 +27,9 @@
 			const hud = new Hud();
 			hud.show();
 
-			// Test planet params; later these come from the planet you landed on in space.
+			// The planet you landed on in space decides the world (seed, colors, gravity). Opened directly: the defaults.
 			const world = new SurfaceWorld(renderer, hud);
-			world.enter({ groundColor: 0xc2734a, skyColor: 0xf0c8a0 });
+			world.enter(planetParams(loadState()));
 
 			window.addEventListener('resize', () => {
 				world.onResize(window.innerWidth, window.innerHeight);
