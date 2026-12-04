@@ -24,6 +24,7 @@ import {
 } from '../systems/tasks.js';
 import { createNpc, TALK_RADIUS } from '../models/npc.js';
 import { createRocket, PAD_RADIUS, ROCKET_RADIUS, ROCKET_HEIGHT } from '../models/rocket.js';
+import { buyFuel, canBuyFuel, readFuel } from '../systems/fuel.js';
 import { createCottage, createTower, disposeBuilding, getSolids, setBuildingHighlight, setBuildingTint, showShards, createRubble } from '../models/building.js';
 import { createBeam } from '../models/marker.js';
 import { addRuin, isRuined, ruinsIn } from '../systems/ruins.js';
@@ -209,6 +210,7 @@ export class SurfaceWorld {
 		this.physics.addSolidCylinder(rx, ry, rz, ROCKET_RADIUS, ROCKET_HEIGHT);
 		this.inLaunchZone = false;
 		this.takeoff = null; // { time, ground, fading } while the takeoff plays
+		this.hud.setFuel(readFuel()); // null (hidden) if you didn't arrive from space
 
 		// The task marker: one beam, moved to whatever the task points at (hidden when there's nothing). See updateMarker().
 		this.beam = createBeam();
@@ -929,7 +931,6 @@ export class SurfaceWorld {
 	openTalk() {
 		this.keys.clear(); // stop walking
 		document.exitPointerLock();
-		const onClose = () => this.renderer.domElement.requestPointerLock(); // back to the game
 		const { state } = this;
 		const seed = this.planet.seed;
 		const task = state.task;
@@ -939,13 +940,13 @@ export class SurfaceWorld {
 			const gb = claimReward(state, seed);
 			this.hud.setRam(ramOf(state));
 			this.showTask();
-			this.hud.openDialog({ text: doneText(task), detail: `+${gb} GB  →  RAM ${ramOf(state)} / ${PC_RAM_GOAL} GB`, onClose });
+			this.talk({ text: doneText(task), detail: `+${gb} GB  →  RAM ${ramOf(state)} / ${PC_RAM_GOAL} GB` });
 			return;
 		}
 
 		// Still working on it: a reminder.
 		if (task) {
-			this.hud.openDialog({ text: reminderText(task), onClose });
+			this.talk({ text: reminderText(task) });
 			return;
 		}
 
@@ -955,17 +956,43 @@ export class SurfaceWorld {
 		const offer = offerFor(state, seed, candidates.length > 0, towns.length >= 3);
 		if (offer) this.fillTargets(offer, candidates, towns);
 		if (!offer) {
-			this.hud.openDialog({ text: noTasksText(seed), onClose });
+			this.talk({ text: noTasksText(seed) });
 			return;
 		}
-		this.hud.openDialog({
+		this.talk({
 			text: offerText(offer, state, seed),
 			detail: `Reward: ${offer.reward} GB RAM`,
 			buttons: [
 				{ label: 'Accept', onClick: () => { acceptTask(state, offer, seed); this.showTask(); } },
 				{ label: 'Not now' },
 			],
-			onClose,
+		});
+	}
+
+	/**
+	 * Show an NPC dialog, with a "trade RAM for fuel" button added when you can afford it. Closing it puts you back
+	 * in the game.
+	 * @param {{ text: string, detail?: string, buttons?: object[] }} options same as hud.openDialog()
+	 */
+	talk({ text, detail = null, buttons = [{ label: 'OK' }] }) {
+		const trade = canBuyFuel(this.state) ? [{ label: 'Trade 1 GB for fuel', onClick: () => this.tradeFuel() }] : [];
+		this.hud.openDialog({
+			text,
+			detail,
+			buttons: [...buttons, ...trade],
+			onClose: () => this.renderer.domElement.requestPointerLock(),
+		});
+	}
+
+	/** Pay 1 GB for fuel (see fuel.js) and say how it went. */
+	tradeFuel() {
+		const added = buyFuel(this.state, this.planet.seed);
+		const fuel = readFuel();
+		this.hud.setRam(ramOf(this.state));
+		this.hud.setFuel(fuel);
+		this.talk({
+			text: `"Pleasure doing business. That's ${added} more fuel in your tank."`,
+			detail: `−1 GB  →  RAM ${ramOf(this.state)} / ${PC_RAM_GOAL} GB  ·  ⛽ ${Math.round(fuel.fuelLevel)} / ${fuel.maxFuelLevel}`,
 		});
 	}
 

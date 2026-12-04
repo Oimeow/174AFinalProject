@@ -37,6 +37,7 @@ const STYLE = `
 .hud-toast.shown { opacity: 1; }
 .hud-toast-title { font-size: 30px; font-weight: 700; letter-spacing: 0.04em; }
 .hud-toast-detail { margin-top: 4px; font-size: 16px; font-weight: 600; opacity: 0.85; }
+.hud-right { display: flex; gap: 18px; }
 .hud-fade { position: absolute; inset: 0; background: #fff; opacity: 0; transition: opacity 1s linear; } /* takeoff fade */
 .hud [hidden] { display: none !important; } /* otherwise display: flex above would override the hidden attribute */
 `;
@@ -51,7 +52,7 @@ export class Hud {
 			<div class="hud-bar">
 				<span class="hud-planet"></span>
 				<span class="hud-seed" hidden></span>
-				<span class="hud-ram"></span>
+				<span class="hud-right"><span class="hud-fuel" hidden></span><span class="hud-ram"></span></span>
 			</div>
 			<div class="hud-crosshair"></div>
 			<div class="hud-marker" hidden><span class="hud-marker-text"></span><span class="hud-marker-arrow">▲</span></div>
@@ -70,6 +71,7 @@ export class Hud {
 		`;
 		this.planetEl = this.root.querySelector('.hud-planet');
 		this.ramEl = this.root.querySelector('.hud-ram');
+		this.fuelEl = this.root.querySelector('.hud-fuel');
 		this.fadeEl = this.root.querySelector('.hud-fade');
 		this.seedEl = this.root.querySelector('.hud-seed');
 		this.promptEl = this.root.querySelector('.hud-prompt');
@@ -117,6 +119,12 @@ export class Hud {
 	/** @param {number} gb RAM collected so far, shown on the right out of what the PC needs */
 	setRam(gb) {
 		this.ramEl.textContent = `${gb} / ${PC_RAM_GOAL} GB RAM`;
+	}
+
+	/** @param {{ fuelLevel: number, maxFuelLevel: number }|null} fuel the ship's fuel, shown next to the RAM; null hides it */
+	setFuel(fuel) {
+		this.fuelEl.hidden = !fuel;
+		if (fuel) this.fuelEl.textContent = `⛽ ${Math.round(fuel.fuelLevel)} / ${fuel.maxFuelLevel}`;
 	}
 
 	/**
@@ -183,7 +191,8 @@ export class Hud {
 	 * @param {object} options
 	 * @param {string} options.text what the NPC says
 	 * @param {string} [options.detail] a highlighted line under it, like "Reward: 2 GB RAM"
-	 * @param {{ label: string, onClick?: () => void }[]} [options.buttons] each one closes the dialog, then runs its onClick
+	 * @param {{ label: string, onClick?: () => void }[]} [options.buttons] each one runs its onClick, then closes the
+	 *   dialog. If the onClick opened another dialog (like "here's your fuel"), that one stays up instead
 	 * @param {() => void} [options.onClose] runs whenever the dialog closes (any button, or the ✕)
 	 */
 	openDialog({ text, detail = null, buttons = [{ label: 'OK' }], onClose = null }) {
@@ -196,13 +205,15 @@ export class Hud {
 			button.className = 'hud-dialog-button';
 			button.textContent = label;
 			button.addEventListener('click', () => {
-				this.closeDialog();
+				const id = this.dialogId;
 				if (onClick) onClick();
+				if (this.dialogId === id) this.closeDialog(); // still the same dialog: nothing new was opened
 			});
 			return button;
 		}));
 		this.onDialogClose = onClose;
 		this.dialogEl.hidden = false;
+		this.dialogId = (this.dialogId ?? 0) + 1; // which dialog this is, so a button can tell if it opened a new one
 	}
 
 	closeDialog() {
