@@ -58,14 +58,44 @@ function start() {
 	ship.obj.position.set(20,0,100);
 	space = SPACE.randomGenerateSpace(8);
 
-
+	const returning = !!window.localStorage.getItem("shipPos"); // a save is waiting: we're back from a surface
 	helper.restoreSpaceState(space, ship);	// save state management
+	if (returning) placeShipOffPlanet();
 
 	scene.add(space.objs);
 	scene.add(ship.obj);
 }
 
 let orbitingEnabled = true;
+
+const RELAUNCH_GAP = 5; // after takeoff, the ship starts this many units outside the planet's atmosphere
+
+/**
+ * Back from a surface: the ship was saved right where it touched the planet. Move it out past the atmosphere's
+ * collision box and point it straight away from the planet, so W flies you off instead of back down.
+ */
+function placeShipOffPlanet() {
+	const planet = space.planets[loadState().currentPlanet?.index];
+	if (!planet) return; // no record of which planet: leave the ship where it was saved
+
+	// Which way is "away": from the planet's center toward the ship, flat (the ship never pitches).
+	const center = planet.obj.position;
+	const away = ship.obj.position.clone().sub(center).setY(0);
+	if (away.lengthSq() === 0) away.set(0, 0, 1); // dead center somehow: any direction works
+	away.normalize();
+
+	// How far out is safe: collisions compare boxes, so clear the corner of the atmosphere's box, not just its sphere.
+	const atmosphereBox = new THREE.Box3().setFromObject(planet.atmosphere);
+	const clear = atmosphereBox.getBoundingSphere(new THREE.Sphere()).radius;
+
+	const y = ship.obj.position.y;
+	ship.obj.position.copy(center).addScaledVector(away, clear + RELAUNCH_GAP).setY(y);
+
+	// The ship's nose is -Z turned by yaw: (-sin yaw, 0, -cos yaw). Solve that for "away".
+	// (Setting yaw, not lookAt: ship.update() rebuilds the rotation from yaw every frame.)
+	ship.yaw = Math.atan2(-away.x, -away.z);
+	ship.velocity.set(0, 0, 0);
+}
 
 let landing = false; // touched a planet: the fade to its surface keeps going until it's done, even if you fly out
 let canLand = false; // true once you've been clear of every planet (coming back from one puts you touching it)
