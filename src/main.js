@@ -74,18 +74,18 @@ let orbitingEnabled = true;
 const RELAUNCH_GAP = 5; // after takeoff, the ship starts this many units outside the planet's atmosphere
 
 /**
- * Back from a surface: the ship was saved right where it touched the planet. Move it out past the atmosphere's
- * collision box and point it straight away from the planet, so W flies you off instead of back down.
+ * Back from a surface: the ship was saved right where it touched the planet. Move it behind the planet (along its
+ * orbit), out past the atmosphere's collision box, and point it away, so the planet pulls away and W flies you off.
  */
 function placeShipOffPlanet() {
 	const planet = space.planets[loadState().currentPlanet?.index];
 	if (!planet) return; // no record of which planet: leave the ship where it was saved
 
-	// Which way is "away": from the planet's center toward the ship, flat (the ship never pitches).
+	// Which way is "away": straight behind the planet in its orbit. Planets orbit faster than the ship can get going,
+	// so parking it on any other side lets the planet run into it and land you again. Position on the orbit is
+	// (cos a, 0, sin a) * r, so the planet moves along (-sin a, 0, cos a); behind it is the opposite of that.
 	const center = planet.obj.position;
-	const away = ship.obj.position.clone().sub(center).setY(0);
-	if (away.lengthSq() === 0) away.set(0, 0, 1); // dead center somehow: any direction works
-	away.normalize();
+	const away = new THREE.Vector3(Math.sin(planet.angle), 0, -Math.cos(planet.angle));
 
 	// How far out is safe: collisions compare boxes, so clear the corner of the atmosphere's box, not just its sphere.
 	const atmosphereBox = new THREE.Box3().setFromObject(planet.atmosphere);
@@ -225,6 +225,7 @@ function animate() {
 
 
 	if (helper.returnWinCondition(space.star, ship, 600, 500, PC_RAM_GOAL)) {
+	// if (true) {
 		startWin(); // runs once: next frame takes the `won` branch at the top
 	}
 

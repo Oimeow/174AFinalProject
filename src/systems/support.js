@@ -28,14 +28,14 @@ export function dropFloating(shards, before) {
 }
 
 /**
- * Sort pieces into groups that touch each other. The first group is the one on the ground (empty if none is).
+ * Sort pieces into groups that touch each other. The first group is the one on the ground (empty if none is)
  * @param {{ faces: THREE.Vector3[][] }[]} pieces
  * @returns {object[][]}
  */
 function groupsOf(pieces) {
 	const info = pieces.map(describe);
 
-	// Who touches who. Box check first: it's cheap and rules out almost every pair.
+	// Who touches who. Box check first it's cheap and rules out almost every pair
 	const links = pieces.map(() => []);
 	for (let i = 0; i < pieces.length; i++) {
 		for (let j = i + 1; j < pieces.length; j++) {
@@ -46,7 +46,7 @@ function groupsOf(pieces) {
 		}
 	}
 
-	// Flood out from every piece on the ground: whatever it reaches stays up.
+	// Flood out from every piece on the ground, whatever it reaches stays up.
 	const group = new Array(pieces.length).fill(-1); // which group each piece is in, -1 = not found yet
 	const spread = (start, id) => {
 		const todo = [start];
