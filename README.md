@@ -6,12 +6,14 @@ Damian Toma (dtoma@ucla.edu | 606964154 | Oimeow)
 Jay Thapar (jayt02@ucla.edu | 806679434 | Jay-Thpr)
 Kevin Wong (rectangles@ucla.edu | 806222091 | kwong05)
 
+Check out https://github.com/Oimeow/174AFinalProject for our repo!
+
 ## Setup
 ```
 $ npm install
 $ npx vite
 ```
-This will install 3js and Rapier (physics engine) and start the game. Then open the `localhost` link Vite prints.
+This will install 3js and Rapier (physics engine) and start the game. Then open the localhost link Vite prints.
 
 ## Playing the game
 There are two contexts that you'll play in: in space and on the surface of a planet.
@@ -43,7 +45,7 @@ Use `WASD` and the mouse to move the player. Holding down `SHIFT` while moving w
 
 Use `E` to interact with NPCs.
 
-Use `MOUSE1` (left click) to throw explosives and `F` to shatter/punch nearby objects.
+Use `Left Click` to throw explosives and `F` to shatter/punch nearby objects.
 
 Use `Q` to grapple onto the highlighted building, and `Q` again to let go. While hooked, `Space` lets go early with a jump.
 
