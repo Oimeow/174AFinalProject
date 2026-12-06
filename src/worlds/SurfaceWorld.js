@@ -573,7 +573,9 @@ export class SurfaceWorld {
 		const feet = this.camera.position.clone();
 		feet.y -= EYE_HEIGHT;
 		const { moved, grounded } = this.physics.movePlayer(feet, move);
-		if (moving || this.grapple || !grounded) {
+		if (moving || zipping || !grounded) {	// the player is permitted to move
+			console.log("valid event");
+			console.log(moving, this.grapple, !grounded);
 			this.camera.position.set(feet.x, feet.y + EYE_HEIGHT, feet.z);
 		}
 		this.grounded = grounded;
