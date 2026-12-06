@@ -573,8 +573,9 @@ export class SurfaceWorld {
 		const feet = this.camera.position.clone();
 		feet.y -= EYE_HEIGHT;
 		const { moved, grounded } = this.physics.movePlayer(feet, move);
-		if (moving || this.grapple)
+		if (moving || this.grapple || !grounded) {
 			this.camera.position.set(feet.x, feet.y + EYE_HEIGHT, feet.z);
+		}
 		this.grounded = grounded;
 		if (grounded && this.upSpeed < 0) this.upSpeed = 0;                  // standing on something: stop falling
 		if (this.upSpeed > 0 && moved.y < move.y - 0.001) this.upSpeed = 0; // bumped your head going up: start falling
